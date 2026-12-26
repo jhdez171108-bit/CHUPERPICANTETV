@@ -205,13 +205,16 @@ export function createXuperResolver(options) {
   const fetchImpl = (options && options.fetchImpl) || globalThis.fetch;
   const logger = (options && options.logger) || (() => {});
 
+  // IP opcional para simular la ubicacion del cliente ante el portal (geo).
+  const forwardXff = String((options && options.xff) || process.env.XUPER_XFF || '').trim();
+
   let session = null;
   let sessionInFlight = null;
 
   async function post(pathname, body) {
     const response = await fetchImpl(baseUrl + pathname, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: forwardXff ? { 'content-type': 'application/json', 'x-forwarded-for': forwardXff, 'x-real-ip': forwardXff } : { 'content-type': 'application/json' },
       body: JSON.stringify(body || {}),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });

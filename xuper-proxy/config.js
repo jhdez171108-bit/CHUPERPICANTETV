@@ -130,7 +130,9 @@ var FORWARDED_REQUEST_HEADERS = [
     'apkver',
     'processresult',
     'needencrypt',
-    'spkgver'
+    'spkgver',
+    'x-forwarded-for',
+    'x-real-ip'
 ];
 
 // Upstream response headers relayed to the browser. Only content metadata:
