@@ -15,7 +15,15 @@ Cadena de reproducción resuelta por el addon:
 2. **Películas / series**: `v10/startPlayVOD` → pistas → `v14/getSlbInfo` (CDN VOD) → copias `{base}/vod/{contentId}_media.{ext}` → `POST /xuper/vod/openstream` (copia directa o HLS por rangos).
 3. Los tokens del CDN están atados a la IP del proceso, por eso el addon devuelve URLs de su propio `/xuper/...` y retransmite las peticiones al firmador local (misma IP).
 
-## Puesta en marcha (todo en GitHub)
+## URL fija 24/7 en VPS (actual)
+
+- **URL del addon:** `https://64.177.88.233:8443/manifest.json` (fija; Vultr Cloud Compute $5/mes, **Mexico City**, Ubuntu 22.04).
+- El addon corre 24/7 con systemd (`chuper-addon.service`, `ADDON_BASE_URL=https://64.177.88.233:8443`, escucha en `127.0.0.1:8787`) y se publica con nginx en el puerto 8443 con un certificado de Let's Encrypt por IP (`shortlived`, renovado por `snap.certbot.renew.timer` + hook que recarga nginx).
+- **La region importa:** desde EE. UU. (Miami, runners de GitHub) Xuper solo muestra "Peliculas gratuitas", 0 series y el vivo responde 410. Desde Mexico City / Nicaragua / Peru da el catalogo completo (50 peliculas, 50 series) y reproduce.
+- En Stremio: **Addons -> Install from URL** -> `https://64.177.88.233:8443/manifest.json`.
+- Diagnostico: `GET https://64.177.88.233:8443/debug/xuper` (debe devolver `movies.rows: 27` y `series.rows: 31`).
+
+## Puesta en marcha (alternativa: todo en GitHub)
 
 GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar Node ni mantener la sesión/CDN de Xuper. La reproducción la da el workflow `Xuper Addon 24/7`, que corre el addon en un runner de GitHub y lo publica con un túnel HTTPS. Tu PC no interviene.
 
