@@ -13,8 +13,7 @@ function isPublicHttpsUrl(value) {
     const url = new URL(value);
     if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return false;
     const host = url.hostname.toLowerCase();
-    const ipLiteral = host.replace(/^\\[|\\]$/g, '');
-    if (/^[0-9.]+$/.test(ipLiteral) || ipLiteral.includes(':')) return false;
+    if (/^[0-9.]+$/.test(host) || host.includes(':')) return false;
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false;
     if (/^(127\.|10\.|192\.168\.|169\.254\.)/.test(host)) return false;
     const private172 = host.match(/^172\.(\d+)\./);
