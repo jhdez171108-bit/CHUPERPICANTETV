@@ -1,41 +1,32 @@
 # CHUPERPICANTETV
 
-Addon de Stremio dedicado exclusivamente a televisión en vivo.
+Addon Stremio dedicado exclusivamente a televisión en vivo.
 
-## Estructura preparada
-- Manifiesto Stremio: `site/manifest.json` (generado al publicar).
-- Catálogo y metadatos: generados desde `data/channels.json`.
-- Flujo de publicación: GitHub Actions + GitHub Pages.
-- Generador: `scripts/build-pages.mjs`.
-- No se incluyen películas ni series.
+## Publicación GitHub Pages
 
-## Cargar el catálogo del ZIP Xuper
-El archivo `data/channels.json` debe contener únicamente metadatos públicos y saneados con esta forma:
-`[{ "code": "identificador", "name": "Nombre del canal", "logo": "https://..." }]`
+- Página: https://jhdez171108-bit.github.io/CHUPERPICANTETV/
+- Manifiesto: https://jhdez171108-bit.github.io/CHUPERPICANTETV/manifest.json
+- Catálogo: https://jhdez171108-bit.github.io/CHUPERPICANTETV/catalog/tv/chuperpicantetv_live.json
 
-No subir `playCode`, `license`, tokens, cookies, credenciales, sesiones ni URLs firmadas. El ZIP contiene 1,034 registros con servicio LIVE; el catálogo saneado se entrega aparte para reemplazar el archivo provisional `data/channels.json`.
+El flujo de GitHub Actions genera los archivos estáticos desde `data/channels.json` y publica la carpeta `site/`.
 
-## GitHub Pages
-En Settings → Pages → Build and deployment, seleccionar **GitHub Actions**. Cada push a `main` ejecutará `scripts/build-pages.mjs` y publicará la carpeta `site/`.
+## Estado funcional
 
-## Manifiesto previsto
-`https://jhdez171108-bit.github.io/CHUPERPICANTETV/manifest.json`
+**Publicación de catálogo, no reproducción en vivo.** GitHub Pages solo aloja archivos estáticos. No ejecuta Node.js, no mantiene sesiones del proveedor, no renueva licencias ni firma/retransmite segmentos HLS. Por ese motivo los endpoints estáticos `stream/tv/*.json` devuelven `{"streams":[]}`.
 
-## Estado de reproducción
-El ZIP incluye módulos de proxy Node.js para resolver portal, renovar sesiones/licencias y firmar/reescribir streams HLS. Esos módulos necesitan un proceso de servidor y estado de sesión. GitHub Pages solo sirve archivos estáticos; no ejecuta ese proxy. Por seguridad, no se publican licencias ni credenciales y el generador devuelve streams vacíos hasta integrar un servicio de reproducción autorizado.
+El manifiesto puede servir para validar la instalación y visualizar el catálogo, pero no debe anunciarse como servicio de televisión reproducible hasta que exista un mecanismo externo, documentado y autorizado por el proveedor para autenticar usuarios y entregar streams.
 
-**No considerar el addon listo para ver canales hasta que se conecte y pruebe el componente de reproducción.**
+## Seguridad
 
+El catálogo público contiene únicamente identificadores y metadatos. No subir licencias, playCode, tokens, cookies, contraseñas, sesiones, URLs firmadas ni capturas privadas. El ZIP del proxy Xuper permanece privado y no debe publicarse en este repositorio.
 
-## Backend Stremio actualizado
-El backend Node.js ahora acepta fuentes HTTPS autorizadas mediante `AUTHORIZED_LIVE_STREAMS_JSON`, incluye CORS y pruebas automatizadas. El ZIP Xuper no se publica ni se conecta a rutas privadas de autenticación/licencias. GitHub Pages publica el catálogo estático; para reproducir se debe desplegar `backend/` en un host Node.js y configurar fuentes autorizadas.
+## Desarrollo
 
-## Integración con Xuper y pruebas
-Consulta [el análisis técnico Xuper → Stremio](docs/XUPER_STREMIO_INTEGRATION.md) para conocer las diferencias de autenticación entre Kino y Stremio, y el alcance de la integración segura.
-
-Para ejecutar el backend y sus pruebas con Node.js 20 o superior:
+Requisitos: Node.js 20 o superior.
 
 ```bash
-npm test --prefix backend
-npm start --prefix backend
+node scripts/build-pages.mjs
+node --test backend/*.test.mjs
 ```
+
+GitHub Pages se configura en **Settings → Pages → Build and deployment → GitHub Actions**. El workflow `.github/workflows/pages.yml` publica automáticamente al hacer push a `main`.
