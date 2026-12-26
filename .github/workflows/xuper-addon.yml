@@ -16,6 +16,14 @@
 on:
   schedule:
     - cron: '0 */5 * * *'
+  push:
+    paths:
+      - 'backend/xuper-addon.mjs'
+      - 'backend/xuper-upstream.mjs'
+      - 'xuper-proxy/**'
+      - 'tools/region-dumped/**'
+      - 'data/channels.json'
+      - '.github/workflows/xuper-addon.yml'
   workflow_dispatch:
 
 concurrency:
