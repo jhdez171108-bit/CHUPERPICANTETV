@@ -29,3 +29,13 @@ El ZIP incluye módulos de proxy Node.js para resolver portal, renovar sesiones/
 
 ## Backend Stremio actualizado
 El backend Node.js ahora acepta fuentes HTTPS autorizadas mediante `AUTHORIZED_LIVE_STREAMS_JSON`, incluye CORS y pruebas automatizadas. El ZIP Xuper no se publica ni se conecta a rutas privadas de autenticación/licencias. GitHub Pages publica el catálogo estático; para reproducir se debe desplegar `backend/` en un host Node.js y configurar fuentes autorizadas.
+
+## Integración con Xuper y pruebas
+Consulta [el análisis técnico Xuper → Stremio](docs/XUPER_STREMIO_INTEGRATION.md) para conocer las diferencias de autenticación entre Kino y Stremio, y el alcance de la integración segura.
+
+Para ejecutar el backend y sus pruebas con Node.js 20 o superior:
+
+```bash
+npm test --prefix backend
+npm start --prefix backend
+```
