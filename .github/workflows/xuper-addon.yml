@@ -1,4 +1,4 @@
-﻿name: Xuper Addon 24/7 (TV, peliculas y series)
+name: Xuper Addon 24/7 (TV, peliculas y series)
 
 # Mantiene el addon Stremio y el proxy Xuper corriendo en un runner de GitHub
 # y lo publica por un tunel HTTPS. Un job dura ~5 h 33 min (limite de GitHub:
@@ -8,10 +8,15 @@
 # Secretos opcionales (Settings > Secrets and variables > Actions):
 #   CLOUDFLARE_TUNNEL_TOKEN  tunel con nombre de Cloudflare (URL fija, p.ej.
 #                            https://xuper.tudominio.com -> http://localhost:8787)
+#   SERVEO_SSH_KEY           clave privada cuya publica esta registrada en la
+#                            cuenta gratuita de Serveo (URL fija, sin dominio)
+#   SERVEO_SUBDOMAIN         subdominio Serveo a pedir, p.ej. chuperpicantetv
+#                            (queda https://chuperpicantetv.serveo.net)
 #   NGROK_AUTHTOKEN          ngrok (URL fija con NGROK_DOMAIN, plan gratuito)
 #   NGROK_DOMAIN             dominio estatico de ngrok, p.ej. mi-addon.ngrok-free.app
 #   ADDON_PUBLIC_URL         URL publica para mostrar y comprobar el manifiesto
 # Sin secretos usa un tunel rapido de Cloudflare (la URL cambia en cada job).
+# Orden de preferencia: Cloudflare con nombre > Serveo > ngrok > Cloudflare rapido.
 
 on:
   schedule:
@@ -67,14 +72,32 @@ jobs:
       - name: Abrir tunel publico
         env:
           CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          SERVEO_SSH_KEY: ${{ secrets.SERVEO_SSH_KEY }}
+          SERVEO_SUBDOMAIN: ${{ secrets.SERVEO_SUBDOMAIN }}
           NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
           NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
+          ADDON_PUBLIC_URL: ${{ secrets.ADDON_PUBLIC_URL }}
         run: |
+          tunnel_pattern='https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app|serveo\.net|serveousercontent\.com)'
+          explicit_url="$ADDON_PUBLIC_URL"
           if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
             echo "Tunel: Cloudflare con nombre (URL fija configurada en el panel de Zero Trust)"
             curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
             chmod +x cloudflared
             nohup ./cloudflared tunnel run --token "$CLOUDFLARE_TUNNEL_TOKEN" > tunnel.log 2>&1 &
+          elif [ -n "$SERVEO_SSH_KEY" ]; then
+            echo "Tunel: Serveo (SSH)"
+            install -d -m 700 ~/.ssh
+            printf '%s\n' "$SERVEO_SSH_KEY" > ~/.ssh/serveo_key
+            chmod 600 ~/.ssh/serveo_key
+            if [ -n "$SERVEO_SUBDOMAIN" ]; then
+              forward="$SERVEO_SUBDOMAIN:80:127.0.0.1:8787"
+            else
+              forward="80:127.0.0.1:8787"
+            fi
+            nohup ssh -i ~/.ssh/serveo_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+              -T -R "$forward" serveo.net < /dev/null > tunnel.log 2>&1 &
           elif [ -n "$NGROK_AUTHTOKEN" ]; then
             echo "Tunel: ngrok"
             curl -fsSL -o ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
@@ -86,40 +109,54 @@ jobs:
               nohup ./ngrok http 8787 --log=stdout > tunnel.log 2>&1 &
             fi
           else
-            echo "Tunel: rapido de Cloudflare (URL temporal; define CLOUDFLARE_TUNNEL_TOKEN o NGROK_AUTHTOKEN para una URL fija)"
+            echo "Tunel: rapido de Cloudflare (URL temporal; define CLOUDFLARE_TUNNEL_TOKEN, SERVEO_SSH_KEY + SERVEO_SUBDOMAIN o NGROK_AUTHTOKEN para una URL fija)"
             curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
             chmod +x cloudflared
             nohup ./cloudflared tunnel --url http://127.0.0.1:8787 > tunnel.log 2>&1 &
           fi
+          url=""
           for i in $(seq 1 30); do
-            grep -Eqo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log && break
+            url=$(grep -Eo "$tunnel_pattern" tunnel.log | sort -u | head -1 || true)
+            [ -n "$url" ] && break
             sleep 1
           done
-          echo 'URL detectada en el log del tunel (si aparece):'
-          grep -Eo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log | sort -u | head -3 || true
+          if [ -n "$SERVEO_SSH_KEY" ] && [ -z "$url" ] && [ -n "$SERVEO_SUBDOMAIN" ]; then
+            case "$SERVEO_SUBDOMAIN" in
+              *.*) url="https://$SERVEO_SUBDOMAIN" ;;
+              *) url="https://$SERVEO_SUBDOMAIN.serveo.net" ;;
+            esac
+          fi
+          echo 'URL del tunel:'
+          echo "${url:-(no detectada)}"
+          echo '--- tunnel.log (ultimas lineas) ---'
           tail -n 15 tunnel.log || true
-          url=$(grep -Eo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log | sort -u | head -1 || true)
           if [ -n "$url" ]; then
             {
               echo '## CHUPERPICANTETV listo'
               echo "- Manifiesto para Stremio: $url/manifest.json"
-              echo '- Si la URL es trycloudflare.com es temporal (cambia en cada relevo): define CLOUDFLARE_TUNNEL_TOKEN o NGROK_AUTHTOKEN/NGROK_DOMAIN para una URL fija.'
+              echo '- Si la URL es trycloudflare.com es temporal (cambia en cada relevo): define CLOUDFLARE_TUNNEL_TOKEN, SERVEO_SSH_KEY + SERVEO_SUBDOMAIN o NGROK_AUTHTOKEN/NGROK_DOMAIN para una URL fija.'
             } >> "$GITHUB_STEP_SUMMARY"
+            if [ -z "$explicit_url" ]; then
+              echo "ADDON_PUBLIC_URL=$url" >> "$GITHUB_ENV"
+              echo "ADDON_PUBLIC_URL_AUTO=1" >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: Comprobar manifiesto publico
-        env:
-          ADDON_PUBLIC_URL: ${{ secrets.ADDON_PUBLIC_URL }}
+        if: env.ADDON_PUBLIC_URL != ''
         run: |
-          if [ -n "$ADDON_PUBLIC_URL" ]; then
-            for i in $(seq 1 20); do
-              if curl -fsS "$ADDON_PUBLIC_URL/manifest.json" | head -c 400; then echo; echo "Manifiesto OK: $ADDON_PUBLIC_URL/manifest.json"; exit 0; fi
-              sleep 3
-            done
-            echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el hostname del tunel)"; exit 1
-          else
-            echo "Sin secreto ADDON_PUBLIC_URL: no se comprueba la URL externa."
+          for i in $(seq 1 25); do
+            if body=$(curl -fsS -m 20 "$ADDON_PUBLIC_URL/manifest.json"); then
+              printf '%s\n' "$body" | head -c 300
+              echo; echo "Manifiesto OK: $ADDON_PUBLIC_URL/manifest.json"; exit 0
+            fi
+            sleep 3
+          done
+          if [ "$ADDON_PUBLIC_URL_AUTO" = "1" ]; then
+            echo "Aviso: no se pudo leer $ADDON_PUBLIC_URL/manifest.json todavia (URL detectada del tunel)."
+            exit 0
           fi
+          echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el hostname del tunel)"; exit 1
 
       - name: Mantener el servicio activo
         run: |
@@ -134,6 +171,7 @@ jobs:
           pkill -f 'xuper-proxy/server.js' 2>/dev/null || true
           pkill -f cloudflared 2>/dev/null || true
           pkill -f ngrok 2>/dev/null || true
+          pkill -f 'ssh .*serveo.net' 2>/dev/null || true
           echo '--- addon.log ---'
           tail -n 50 addon.log 2>/dev/null || true
           echo '--- tunnel.log ---'

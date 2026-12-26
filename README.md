@@ -17,17 +17,31 @@ Cadena de reproducción resuelta por el addon:
 
 ## Puesta en marcha (todo en GitHub)
 
+GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar Node ni mantener la sesión/CDN de Xuper. La reproducción la da el workflow `Xuper Addon 24/7`, que corre el addon en un runner de GitHub y lo publica con un túnel HTTPS. Tu PC no interviene.
+
 1. Sube este repositorio a `main`. Los workflows se despliegan solos.
-2. (Recomendado) URL fija con Cloudflare Tunnel, sin comprar nada extra si ya tienes un dominio en Cloudflare:
+2. Elige una URL fija (la opción A es gratis y sin dominio propio):
+
+   **A. Serveo (recomendado si no tienes dominio ni Cloudflare)**
+   - Crea una cuenta gratuita en <https://console.serveo.net> y añade tu clave pública SSH en *SSH keys*.
+   - Genera la clave en tu PC (solo una vez): `ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\serveo_key -C serveo` y pega el contenido de `serveo_key.pub` en la consola de Serveo.
+   - En GitHub → *Settings → Secrets and variables → Actions → New repository secret*:
+     - `SERVEO_SSH_KEY` = contenido completo de `serveo_key` (clave privada, con las líneas `BEGIN`/`END`).
+     - `SERVEO_SUBDOMAIN` = el nombre que quieras, p. ej. `chuperpicantetv` (tu URL fija será `https://chuperpicantetv.serveo.net/manifest.json`).
+   - El túnel de cuenta gratuita de Serveo no caduca mientras el SSH siga conectado; el aviso anti-phishing de Serveo solo afecta a navegadores (Stremio recibe el JSON y los streams sin problema).
+
+   **B. Cloudflare Tunnel con nombre (URL fija si ya tienes un dominio en Cloudflare)**
    - Panel de Cloudflare → **Zero Trust → Networks → Tunnels → Create a tunnel → Cloudflared**.
-   - Copia el **token** y guárdalo en GitHub: *Settings → Secrets and variables → Actions → New repository secret* con el nombre `CLOUDFLARE_TUNNEL_TOKEN`.
+   - Copia el **token** y guárdalo como secreto `CLOUDFLARE_TUNNEL_TOKEN`.
    - En el túnel: **Public hostname** → `xuper.tudominio.com` → servicio **HTTP** → `localhost:8787`.
-   - Opcional: secreto `ADDON_PUBLIC_URL` = `https://xuper.tudominio.com` para que el workflow compruebe el manifiesto.
-   - Alternativa sin dominio propio: cuenta gratuita de ngrok → secreto `NGROK_AUTHTOKEN` (y opcional `NGROK_DOMAIN` = tu dominio de desarrollo asignado, p. ej. `mi-addon.ngrok-free.app`). Ojo: el plan gratuito de ngrok mide 1 GB de tráfico y 20 000 peticiones al mes (≈ 1,5 h de vídeo), así que sirve para probar o uso muy ligero; el túnel de Cloudflare no mide tráfico.
-3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow**. El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes.
+
+   **C. ngrok** (cuenta gratuita: `NGROK_AUTHTOKEN` y opcional `NGROK_DOMAIN` = dominio estático asignado, p. ej. `mi-addon.ngrok-free.app`). Mide 1 GB de tráfico y 20 000 peticiones al mes (≈ 1,5 h de vídeo): solo para probar o uso muy ligero.
+
+   Opcional en cualquier caso: secreto `ADDON_PUBLIC_URL` = tu URL pública (`https://tu-host`). Si no lo defines, el workflow usa la URL del túnel que detecte y comprueba el manifiesto igualmente.
+3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow** (o espera al cron). El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes. La URL fija aparece en el resumen del job (*Summary*).
 4. En Stremio: **Addons → Install from URL →** `https://<tu-host>/manifest.json`.
 
-Sin secretos de túnel el workflow usa un túnel rápido de Cloudflare: funciona, pero la URL cambia en cada relevo (solo para pruebas; en el log del job aparece la URL).
+Sin ningún secreto de túnel el workflow usa un túnel rápido de Cloudflare (`trycloudflare.com`): funciona, pero la URL cambia en cada relevo (solo para pruebas; aparece en el log y en el resumen del job).
 
 ### Créditos de GitHub Actions
 
