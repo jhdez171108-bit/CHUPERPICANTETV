@@ -33,7 +33,7 @@ function getId(pathname, kind) {
   const m = pathname.match(new RegExp('^/' + kind + '/tv/([^/]+)\\.json$'));
   return m ? decodeURIComponent(m[1]) : null;
 }
-const server = http.createServer(async (req, res) => {
+const server = http.createServer(async (req, res) => {\n  res.setHeader('access-control-allow-origin', '*');\n  res.setHeader('access-control-allow-methods', 'GET, OPTIONS');\n  res.setHeader('access-control-allow-headers', 'Content-Type');\n  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
     const url = new URL(req.url, 'http://localhost');
     if (req.method !== 'GET') return json(res, 405, { error: 'method_not_allowed' });
