@@ -134,8 +134,8 @@ jobs:
             exit 1
           fi
           ok=0
-          for i in $(seq 1 20); do
-            if curl -fsS -m 15 "$url/manifest.json" > /dev/null; then ok=1; break; fi
+          for i in $(seq 1 40); do
+            if curl -fsS -m 15 --doh-url https://cloudflare-dns.com/dns-query "$url/manifest.json" > /dev/null; then ok=1; break; fi
             sleep 3
           done
           if [ "$ok" != "1" ]; then
@@ -161,7 +161,7 @@ jobs:
         if: env.ADDON_PUBLIC_URL != ''
         run: |
           for i in $(seq 1 25); do
-            if body=$(curl -fsS -m 20 "$ADDON_PUBLIC_URL/manifest.json"); then
+            if body=$(curl -fsS -m 20 --doh-url https://cloudflare-dns.com/dns-query "$ADDON_PUBLIC_URL/manifest.json"); then
               printf '%s\n' "$body" | head -c 300
               echo; echo "Manifiesto OK: $ADDON_PUBLIC_URL/manifest.json"; exit 0
             fi
