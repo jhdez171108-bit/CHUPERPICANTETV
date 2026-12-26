@@ -23,7 +23,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Probar backend Stremio\n        run: node --test backend/*.test.mjs\n      - name: Generar catálogo y archivos del addon
+      - name: Probar backend Stremio
+        run: node --test backend/*.test.mjs
+      - name: Generar catálogo y archivos del addon
         run: node scripts/build-pages.mjs
       - name: Configure Pages
         uses: actions/configure-pages@v5
