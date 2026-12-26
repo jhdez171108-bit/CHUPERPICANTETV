@@ -38,7 +38,7 @@ GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar No
    **C. ngrok** (cuenta gratuita: `NGROK_AUTHTOKEN` y opcional `NGROK_DOMAIN` = dominio estático asignado, p. ej. `mi-addon.ngrok-free.app`). Mide 1 GB de tráfico y 20 000 peticiones al mes (≈ 1,5 h de vídeo): solo para probar o uso muy ligero.
 
    Opcional en cualquier caso: secreto `ADDON_PUBLIC_URL` = tu URL pública (`https://tu-host`). Si no lo defines, el workflow usa la URL del túnel que detecte y comprueba el manifiesto igualmente.
-3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow** (o espera al cron). El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes. La URL fija aparece en el resumen del job (*Summary*).
+3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow** (o espera al cron). El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes. La URL fija aparece en el resumen del job (*Summary*). Si acabas de añadir los secretos con un job ya en marcha, abre ese run y pulsa **Cancel workflow**: el run en cola arranca en segundos y ya sale con la URL fija.
 4. En Stremio: **Addons → Install from URL →** `https://<tu-host>/manifest.json`.
 
 Sin ningún secreto de túnel el workflow usa un túnel rápido de Cloudflare (`trycloudflare.com`): funciona, pero la URL cambia en cada relevo (solo para pruebas; aparece en el log y en el resumen del job).
