@@ -26,7 +26,7 @@ GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar No
    - Crea una cuenta gratuita en <https://console.serveo.net> y añade tu clave pública SSH en *SSH keys*.
    - Genera la clave en tu PC (solo una vez): `ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\serveo_key -C serveo` y pega el contenido de `serveo_key.pub` en la consola de Serveo.
    - En GitHub → *Settings → Secrets and variables → Actions → New repository secret*:
-     - `SERVEO_SSH_KEY` = contenido completo de `serveo_key` (clave privada, con las líneas `BEGIN`/`END`).
+     - `SERVEO_SSH_KEY` = la clave privada `serveo_key` en base64, en una sola línea: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.ssh\serveo_key"))`
      - `SERVEO_SUBDOMAIN` = el nombre que quieras, p. ej. `chuperpicantetv` (tu URL fija será `https://chuperpicantetv.serveousercontent.com/manifest.json`).
    - El túnel de cuenta gratuita de Serveo no caduca mientras el SSH siga conectado; el aviso anti-phishing de Serveo solo afecta a navegadores (Stremio recibe el JSON y los streams sin problema).
 

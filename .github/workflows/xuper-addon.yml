@@ -8,8 +8,8 @@ name: Xuper Addon 24/7 (TV, peliculas y series)
 # Secretos opcionales (Settings > Secrets and variables > Actions):
 #   CLOUDFLARE_TUNNEL_TOKEN  tunel con nombre de Cloudflare (URL fija, p.ej.
 #                            https://xuper.tudominio.com -> http://localhost:8787)
-#   SERVEO_SSH_KEY           clave privada cuya publica esta registrada en la
-#                            cuenta gratuita de Serveo (URL fija, sin dominio)
+#   SERVEO_SSH_KEY           clave privada en base64 (una sola linea) cuya publica
+#                            esta registrada en la cuenta gratuita de Serveo
 #   SERVEO_SUBDOMAIN         subdominio Serveo a pedir, p.ej. chuperpicantetv
 #                            (cuenta gratuita: https://chuperpicantetv.serveousercontent.com)
 #   NGROK_AUTHTOKEN          ngrok (URL fija con NGROK_DOMAIN, plan gratuito)
@@ -89,7 +89,7 @@ jobs:
           elif [ -n "$SERVEO_SSH_KEY" ]; then
             echo "Tunel: Serveo (SSH)"
             install -d -m 700 ~/.ssh
-            printf '%s\n' "$SERVEO_SSH_KEY" > ~/.ssh/serveo_key
+            printf '%s' "$SERVEO_SSH_KEY" | base64 -d > ~/.ssh/serveo_key
             chmod 600 ~/.ssh/serveo_key
             nohup setsid bash scripts/serveo-tunnel.sh 8787 "$SERVEO_SUBDOMAIN" < /dev/null > tunnel.log 2>&1 &
           elif [ -n "$NGROK_AUTHTOKEN" ]; then

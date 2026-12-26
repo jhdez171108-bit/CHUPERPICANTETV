@@ -13,6 +13,8 @@ else
   forward="80:127.0.0.1:$port"
 fi
 
+ssh-keygen -lf "$HOME/.ssh/serveo_key" 2>&1 || true
+
 while true; do
   echo "[serveo] conectando ($forward)"
   ssh -i "$HOME/.ssh/serveo_key" -o IdentitiesOnly=yes -o BatchMode=yes \
