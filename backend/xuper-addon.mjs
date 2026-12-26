@@ -95,7 +95,9 @@ function baseFromRequest(req) {
   if (BASE_URL_OVERRIDE) return BASE_URL_OVERRIDE;
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || ('127.0.0.1:' + PORT)).split(',')[0].trim();
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const proto = forwardedProto || (/^(localhost|127\.|\[::1\])/i.test(host) ? 'http' : 'https');
+  // Red local (LAN) y loopback van por http; el resto (tuneles) por https.
+  const localHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[::1\])/i.test(host);
+  const proto = forwardedProto || (localHost ? 'http' : 'https');
   return proto + '://' + host;
 }
 
