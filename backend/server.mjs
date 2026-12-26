@@ -34,7 +34,10 @@ function getId(pathname, kind) {
   return m ? decodeURIComponent(m[1]) : null;
 }
 const server = http.createServer(async (req, res) => {
-  res.setHeader('access-control-allow-origin', '*');\n  res.setHeader('access-control-allow-methods', 'GET, OPTIONS');\n  res.setHeader('access-control-allow-headers', 'Content-Type');\n  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-methods', 'GET, OPTIONS');
+  res.setHeader('access-control-allow-headers', 'Content-Type');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
     const url = new URL(req.url, 'http://localhost');
     if (req.method !== 'GET') return json(res, 405, { error: 'method_not_allowed' });
