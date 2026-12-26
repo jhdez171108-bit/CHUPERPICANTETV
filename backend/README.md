@@ -15,6 +15,8 @@ Variables:
 - `HOST`: interfaz de escucha (por defecto 0.0.0.0).
 - `ADDON_BASE_URL`: URL pública del backend, sin barra final.
 - `AUTHORIZED_LIVE_STREAMS_JSON`: mapa JSON opcional de códigos de canal a URLs HTTPS de reproducción autorizadas.
+- `XUPER_AUTHORIZED_RESOLVER_URL`: endpoint HTTPS oficial/propio autorizado que resuelve un canal por su código.
+- `XUPER_RESOLVER_API_KEY`: clave privada de servidor para ese endpoint; configurarla solo como secreto del hosting, nunca en Git ni en el cliente.
 
 Ejemplo de configuración de fuentes autorizadas (como variable de entorno; no guardar en Git):
 
@@ -25,6 +27,10 @@ Ejemplo de configuración de fuentes autorizadas (como variable de entorno; no g
 ```
 
 También se acepta un objeto por canal: `{"codigo_del_canal":{"url":"https://...","title":"Canal HD"}}`.
+
+### Resolución dinámica autorizada
+
+Si se configuran `XUPER_AUTHORIZED_RESOLVER_URL` y `XUPER_RESOLVER_API_KEY`, el backend envía `POST` con `{"channelCode":"CODIGO"}` y cabecera `Authorization: Bearer ...`. El servicio autorizado debe responder `{"streams":[{"url":"https://...m3u8","title":"Canal HD"}]}`. Solo se devuelven URLs HTTPS públicas sin credenciales incrustadas. La clave nunca se envía a Stremio ni se registra en logs. Este contrato permite conectar un resolver oficial; no implementa ni suplanta la identidad privada del cliente Xuper.
 
 ## Endpoints Stremio
 
