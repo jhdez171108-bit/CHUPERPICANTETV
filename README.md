@@ -41,7 +41,7 @@ GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar No
 3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow** (o espera al cron). El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes. La URL fija aparece en el resumen del job (*Summary*). Si acabas de añadir los secretos con un job ya en marcha, abre ese run y pulsa **Cancel workflow**: el run en cola arranca en segundos y ya sale con la URL fija.
 4. En Stremio: **Addons → Install from URL →** `https://<tu-host>/manifest.json`.
 
-Sin ningún secreto de túnel el workflow usa un túnel rápido de Cloudflare (`trycloudflare.com`): funciona, pero la URL cambia en cada relevo (solo para pruebas; aparece en el log y en el resumen del job).
+Sin ningún secreto de túnel el workflow usa un túnel rápido de Cloudflare (`trycloudflare.com`): funciona, pero la URL cambia en cada relevo. La URL pública del túnel en uso se publica sola en `addon-url.txt` y en la portada de GitHub Pages: <https://jhdez171108-bit.github.io/CHUPERPICANTETV/>.
 
 ### Créditos de GitHub Actions
 

@@ -36,6 +36,10 @@ concurrency:
   group: xuper-addon-tunel
   cancel-in-progress: false
 
+permissions:
+  contents: write
+  actions: write
+
 jobs:
   servir:
     runs-on: ubuntu-latest
@@ -166,6 +170,21 @@ jobs:
           echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el tunel)"
           echo '--- tunnel.log ---'; tail -n 40 tunnel.log || true
           exit 1
+
+      - name: Publicar URL actual en GitHub Pages
+        if: env.ADDON_PUBLIC_URL != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/contents/addon-url.txt"
+          sha=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api" | jq -r '.sha // empty' || true)
+          body=$(jq -n --arg c "$(printf '%s\n' "$ADDON_PUBLIC_URL" | base64 -w0)" --arg s "$sha" --arg m "ci: URL publica actual del addon" '{message: $m, content: $c} + (if $s != "" then {sha: $s} else {} end)')
+          if curl -fsS -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d "$body" "$api" > /dev/null; then
+            echo "URL publicada: https://jhdez171108-bit.github.io/CHUPERPICANTETV/addon-url.txt"
+            curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/dispatches" -d '{"ref":"main"}' > /dev/null || echo "No se pudo relanzar Pages (no es critico)"
+          else
+            echo "No se pudo publicar la URL en Pages (no es critico)"
+          fi
 
       - name: Mantener el servicio activo
         run: |

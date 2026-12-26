@@ -6,6 +6,9 @@ const input = path.join(root, 'data', 'channels.json');
 const output = path.join(root, 'site');
 const base = 'https://jhdez171108-bit.github.io/CHUPERPICANTETV';
 
+const urlFile = path.join(root, 'addon-url.txt');
+const addonUrl = fs.existsSync(urlFile) ? fs.readFileSync(urlFile, 'utf8').trim() : '';
+
 if (!fs.existsSync(input)) throw new Error('Falta data/channels.json');
 const channels = JSON.parse(fs.readFileSync(input, 'utf8'));
 if (!Array.isArray(channels) || channels.length === 0) {
@@ -72,8 +75,10 @@ main{width:min(760px,100%);border:1px solid #8d7138;border-radius:24px;padding:c
 <p>Catálogo de canales de televisión para clientes compatibles con el protocolo Stremio.</p>
 <div class="count">${metas.length}</div><p>canales en el catálogo público</p>
 <div class="actions"><a class="btn primary" href="./manifest.json">Abrir manifiesto</a><a class="btn secondary" href="./catalog/tv/chuperpicantetv_live.json">Ver catálogo JSON</a></div>
+${addonUrl ? `<div class="notice"><strong>URL actual del addon:</strong> <code>${addonUrl}/manifest.json</code></div>` : ''}
 <div class="notice"><strong>Estado:</strong> catálogo publicado para pruebas de instalación. La reproducción en vivo todavía no está habilitada en GitHub Pages: los streams requieren un servicio de reproducción autorizado que Pages no puede ejecutar.</div>
 <p class="small">No se publican sesiones, licencias, tokens ni direcciones firmadas del proveedor.</p>
 </main></body></html>`);
+if (addonUrl) fs.writeFileSync(path.join(output, 'addon-url.txt'), addonUrl + '\n');
 fs.writeFileSync(path.join(output, '.nojekyll'), '');
 console.log(`Catálogo generado: ${metas.length} canales; streams reproducibles: 0 (proxy servidor pendiente).`);
