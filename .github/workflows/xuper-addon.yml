@@ -28,6 +28,7 @@ on:
       - 'xuper-proxy/**'
       - 'tools/region-dumped/**'
       - 'data/channels.json'
+      - 'scripts/serveo-tunnel.sh'
       - '.github/workflows/xuper-addon.yml'
   workflow_dispatch:
 
@@ -90,14 +91,7 @@ jobs:
             install -d -m 700 ~/.ssh
             printf '%s\n' "$SERVEO_SSH_KEY" > ~/.ssh/serveo_key
             chmod 600 ~/.ssh/serveo_key
-            if [ -n "$SERVEO_SUBDOMAIN" ]; then
-              forward="$SERVEO_SUBDOMAIN:80:127.0.0.1:8787"
-            else
-              forward="80:127.0.0.1:8787"
-            fi
-            nohup ssh -i ~/.ssh/serveo_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
-              -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-              -T -R "$forward" serveo.net < /dev/null > tunnel.log 2>&1 &
+            nohup setsid bash scripts/serveo-tunnel.sh 8787 "$SERVEO_SUBDOMAIN" < /dev/null > tunnel.log 2>&1 &
           elif [ -n "$NGROK_AUTHTOKEN" ]; then
             echo "Tunel: ngrok"
             curl -fsSL -o ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
@@ -130,6 +124,23 @@ jobs:
           echo "${url:-(no detectada)}"
           echo '--- tunnel.log (ultimas lineas) ---'
           tail -n 15 tunnel.log || true
+          if [ -z "$url" ]; then
+            echo 'No se detecto la URL del tunel'
+            tail -n 40 tunnel.log || true
+            exit 1
+          fi
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS -m 15 "$url/manifest.json" > /dev/null; then ok=1; break; fi
+            sleep 3
+          done
+          if [ "$ok" != "1" ]; then
+            echo "El tunel no responde en $url/manifest.json"
+            echo '--- tunnel.log ---'; tail -n 40 tunnel.log || true
+            echo '--- addon.log ---'; tail -n 30 addon.log || true
+            exit 1
+          fi
+          echo "Tunel verificado: $url/manifest.json"
           if [ -n "$url" ]; then
             {
               echo '## CHUPERPICANTETV listo'
@@ -152,21 +163,27 @@ jobs:
             fi
             sleep 3
           done
-          if [ "$ADDON_PUBLIC_URL_AUTO" = "1" ]; then
-            echo "Aviso: no se pudo leer $ADDON_PUBLIC_URL/manifest.json todavia (URL detectada del tunel)."
-            exit 0
-          fi
-          echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el hostname del tunel)"; exit 1
+          echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el tunel)"
+          echo '--- tunnel.log ---'; tail -n 40 tunnel.log || true
+          exit 1
 
       - name: Mantener el servicio activo
         run: |
           echo "Addon activo. Duracion del job: ~5 h 33 min; el siguiente cron toma el relevo."
-          sleep 20000
+          for i in $(seq 1 167); do
+            sleep 120
+            if ! curl -fsS -m 20 http://127.0.0.1:8787/health > /dev/null; then
+              echo "El addon local dejo de responder (iteracion $i); cierro el job para que el cron lo relance."
+              tail -n 30 addon.log || true
+              exit 1
+            fi
+          done
           echo "Cierre programado del job."
 
       - name: Detener y mostrar registro
         if: always()
         run: |
+          pkill -f serveo-tunnel.sh 2>/dev/null || true
           kill "$(cat addon.pid 2>/dev/null)" 2>/dev/null || true
           pkill -f 'xuper-proxy/server.js' 2>/dev/null || true
           pkill -f cloudflared 2>/dev/null || true
