@@ -63,6 +63,7 @@ Stremio ──HTTPS──► addon (backend/xuper-addon.mjs, :8787)
 - Los tokens están atados a IP: por eso Stremio siempre reproduce por `/xuper/...` del addon y no directo contra el CDN.
 - VOD en TS/H.265: hace falta un reproductor con HEVC.
 - Al reiniciar el job (cada ~5 h 33 min) las sesiones abiertas caducan; pulsar reproducir de nuevo pide una URL fresca.
+- El perfil de Xuper depende de la IP: IPs de Latinoamérica reciben catálogo completo, series y vivo; desde EE. UU. (runners de GitHub) solo «Películas gratuitas», 0 series y 410 en el CDN del vivo. Para reproducción completa usa un backend en Latinoamérica (PC de casa en LAN o VPS LatAm); `GET /debug/xuper` muestra el portal y las filas visibles.
 - El proxy y los catálogos de respaldo están versionados en el repo (`xuper-proxy/`, `tools/region-dumped/`); no contienen tokens, licencias ni contraseñas guardadas.
 
 ## Versión anterior (solo catálogo)

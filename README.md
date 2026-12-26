@@ -58,6 +58,15 @@ Variables: `PORT` (8787), `HOST` (0.0.0.0), `XUPER_PROXY_PORT` (8788, puerto int
 
 `backend/server.mjs` sigue siendo el addon mínimo (solo TV, streams estáticos autorizados) que usan los tests anteriores.
 
+### En la TV de casa (red local, IP de Latinoamérica)
+
+Xuper decide el perfil según la IP que lo consulta: desde Latinoamérica (Perú, Nicaragua…) da catálogo completo, series y señal de vivo; desde EE. UU. solo deja «Películas gratuitas», 0 series y el CDN del vivo responde 410. Los runners de GitHub están en EE. UU., así que el addon de Actions publica catálogo pero no reproduce bien. Para ver todo en la TV, ejecuta el addon en un equipo de casa (IP de Latinoamérica) y publícalo en la red local:
+
+- `scripts/iniciar-addon-tv.bat` (doble clic) o `set HOST=0.0.0.0` + `node backend/xuper-addon.mjs`; el `.bat` muestra la URL de la LAN.
+- En Stremio de la TV: **Addons → Install from URL** → `http://<ip-del-PC>:8787/manifest.json` (TV y PC en la misma red).
+- Las URLs de stream salen con `http://` para IPs de red local (10.x, 172.16-31.x, 192.168.x) y con `https://` para túneles; `ADDON_BASE_URL` manda si está definida.
+- `GET /debug/xuper` resume el portal asignado a tu IP y las filas VOD visibles (perfil gratis o completo).
+
 ## Endpoints del addon
 
 - `GET /manifest.json`

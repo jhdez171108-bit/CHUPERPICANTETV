@@ -96,6 +96,35 @@ async function freePort() {
   return port;
 }
 
+test('addon Xuper: base URL segun el Host (red local http, tunel https)', async t => {
+  const fake = createFakeXuper();
+  await new Promise(resolve => fake.server.listen(0, '127.0.0.1', resolve));
+  const fakeUrl = `http://127.0.0.1:${fake.server.address().port}`;
+  const port = await freePort();
+  const entry = fileURLToPath(new URL('./xuper-addon.mjs', import.meta.url));
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', XUPER_ADDON_NO_PROXY: '1', XUPER_UPSTREAM_URL: fakeUrl, ADDON_BASE_URL: '' },
+    stdio: 'ignore'
+  });
+  t.after(() => { child.kill('SIGTERM'); fake.server.close(); });
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(base + '/health')).ok) { ready = true; break; } } catch { /* aún arrancando */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(ready, true, 'el addon debe arrancar');
+  const logoFor = async host => (await (await fetch(base + '/manifest.json', { headers: { 'x-forwarded-host': host } })).json()).logo;
+
+  await t.test('IP de red local usa http', async () => {
+    assert.equal(await logoFor('192.168.1.145:8787'), 'http://192.168.1.145:8787/logo.svg');
+  });
+  await t.test('host de tunel usa https', async () => {
+    assert.equal(await logoFor('algo.trycloudflare.com'), 'https://algo.trycloudflare.com/logo.svg');
+  });
+});
+
 test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y series', async t => {
   const fake = createFakeXuper();
   await new Promise(resolve => fake.server.listen(0, '127.0.0.1', resolve));
