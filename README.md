@@ -23,7 +23,7 @@ Cadena de reproducción resuelta por el addon:
    - Copia el **token** y guárdalo en GitHub: *Settings → Secrets and variables → Actions → New repository secret* con el nombre `CLOUDFLARE_TUNNEL_TOKEN`.
    - En el túnel: **Public hostname** → `xuper.tudominio.com` → servicio **HTTP** → `localhost:8787`.
    - Opcional: secreto `ADDON_PUBLIC_URL` = `https://xuper.tudominio.com` para que el workflow compruebe el manifiesto.
-   - Alternativa sin dominio: cuenta gratuita de ngrok → secretos `NGROK_AUTHTOKEN` y `NGROK_DOMAIN` (dominio estático gratuito de ngrok, p. ej. `mi-addon.ngrok-free.app`).
+   - Alternativa sin dominio propio: cuenta gratuita de ngrok → secreto `NGROK_AUTHTOKEN` (y opcional `NGROK_DOMAIN` = tu dominio de desarrollo asignado, p. ej. `mi-addon.ngrok-free.app`). Ojo: el plan gratuito de ngrok mide 1 GB de tráfico y 20 000 peticiones al mes (≈ 1,5 h de vídeo), así que sirve para probar o uso muy ligero; el túnel de Cloudflare no mide tráfico.
 3. En GitHub → **Actions → Xuper Addon 24/7 → Run workflow**. El job queda activo ~5 h 33 min; el cron (`0 */5 * * *`) encola el siguiente job y toma el relevo sin cortes.
 4. En Stremio: **Addons → Install from URL →** `https://<tu-host>/manifest.json`.
 
