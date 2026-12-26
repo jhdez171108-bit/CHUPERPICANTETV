@@ -39,7 +39,7 @@ const metas = channels.map(c => ({
 }));
 const manifest = {
   id: 'com.chuperpicantetv.live',
-  version: '1.0.1',
+  version: '1.1.1',
   name: 'CHUPERPICANTETV',
   description: 'Televisión en vivo. Catálogo de canales.',
   logo: base + '/logo.svg',
@@ -60,6 +60,20 @@ for (const meta of metas) {
 fs.writeFileSync(path.join(output, 'logo.svg'),
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#101010"/><path d="M110 150h292v58H110zm0 77h292v58H110zm0 77h190v58H110z" fill="#d5ae55"/><text x="256" y="425" text-anchor="middle" font-family="Arial,sans-serif" font-size="42" font-weight="bold" fill="#fff">CHUPER</text></svg>');
 fs.writeFileSync(path.join(output, 'index.html'),
-  `<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHUPERPICANTETV</title><style>body{margin:0;background:#090909;color:#f4f4f4;font:16px system-ui;display:grid;min-height:100vh;place-items:center}.box{max-width:720px;padding:32px;border:1px solid #80652d;border-radius:18px;background:#151515}h1{color:#d7b35b;letter-spacing:.08em}a{color:#e5c878}</style><main class="box"><h1>CHUPERPICANTETV</h1><p>Addon Stremio dedicado a televisión en vivo.</p><p>Canales en catálogo: <b>${metas.length}</b></p><p>Manifiesto: <a href="./manifest.json">manifest.json</a></p><p>La reproducción se activará al integrar un servicio autorizado para gestionar sesiones y firmas de la fuente.</p></main></html>`);
+  `<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CHUPERPICANTETV · Addon</title><meta name="description" content="Catálogo de televisión en vivo de CHUPERPICANTETV.">
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#28200f 0,#090909 55%);color:#f5f2e9;font:16px system-ui;min-height:100vh;display:grid;place-items:center;padding:24px}
+main{width:min(760px,100%);border:1px solid #8d7138;border-radius:24px;padding:clamp(24px,5vw,48px);background:linear-gradient(145deg,#191919,#0d0d0d);box-shadow:0 24px 80px #0009}
+.brand{color:#d8b45e;letter-spacing:.16em;font-size:.8rem;font-weight:800}h1{font-size:clamp(2rem,7vw,3.5rem);margin:.5rem 0;color:#f4dfaa}p{line-height:1.65;color:#c9c4b8}.count{font-size:2.6rem;font-weight:800;color:#e4c16d}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}.btn{display:inline-block;padding:13px 19px;border-radius:12px;text-decoration:none;font-weight:700}.primary{background:#d7b45f;color:#15120b}.secondary{border:1px solid #78643b;color:#f1d99c}.notice{border-left:3px solid #d7b45f;padding:12px 16px;background:#d7b45f12;color:#e6d7b2;border-radius:8px;font-size:.92rem}.small{font-size:.82rem;color:#918b7e}
+</style></head><body><main>
+<div class="brand">ADDON INDEPENDIENTE · TV EN VIVO</div><h1>CHUPERPICANTETV</h1>
+<p>Catálogo de canales de televisión para clientes compatibles con el protocolo Stremio.</p>
+<div class="count">${metas.length}</div><p>canales en el catálogo público</p>
+<div class="actions"><a class="btn primary" href="./manifest.json">Abrir manifiesto</a><a class="btn secondary" href="./catalog/tv/chuperpicantetv_live.json">Ver catálogo JSON</a></div>
+<div class="notice"><strong>Estado:</strong> catálogo publicado para pruebas de instalación. La reproducción en vivo todavía no está habilitada en GitHub Pages: los streams requieren un servicio de reproducción autorizado que Pages no puede ejecutar.</div>
+<p class="small">No se publican sesiones, licencias, tokens ni direcciones firmadas del proveedor.</p>
+</main></body></html>`);
 fs.writeFileSync(path.join(output, '.nojekyll'), '');
 console.log(`Catálogo generado: ${metas.length} canales; streams reproducibles: 0 (proxy servidor pendiente).`);
