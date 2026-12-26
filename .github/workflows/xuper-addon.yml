@@ -98,6 +98,14 @@ jobs:
           echo 'URL detectada en el log del tunel (si aparece):'
           grep -Eo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log | sort -u | head -3 || true
           tail -n 15 tunnel.log || true
+          url=$(grep -Eo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log | sort -u | head -1 || true)
+          if [ -n "$url" ]; then
+            {
+              echo '## CHUPERPICANTETV listo'
+              echo "- Manifiesto para Stremio: $url/manifest.json"
+              echo '- Si la URL es trycloudflare.com es temporal (cambia en cada relevo): define CLOUDFLARE_TUNNEL_TOKEN o NGROK_AUTHTOKEN/NGROK_DOMAIN para una URL fija.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Comprobar manifiesto publico
         env:
