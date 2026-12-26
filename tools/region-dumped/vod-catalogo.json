@@ -1,0 +1,180 @@
+{
+  "movies": [
+    {
+      "contentId": "50E0A38EFCD4406BABFE4B17276B8113",
+      "name": "I Am Dina",
+      "alias": "Dina",
+      "contentType": "movie",
+      "score": 6.5,
+      "tags": "Drama",
+      "director": "Tony Spataro",
+      "actorDisplay": "Christopher Eccleston",
+      "releaseTime": "2002-03-08",
+      "originalCountry": "Estados Unidos",
+      "duration": "02:05:00",
+      "description": "En la Noruega de 1860, Dina vive junto a un fiordo. Un accidente que causa la muerte de su madre marca su vida.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/9fdba28b-eee6-410f-96e9-df8a4cf59bdc"
+    },
+    {
+      "contentId": "E87EA0C07F9B47CEAE81A3B9B909BFB7",
+      "name": "The Last Horror Movie",
+      "contentType": "movie",
+      "score": 5.5,
+      "tags": "Terror, suspenso",
+      "description": "Un asesino en serie usa un vídeo de terror de alquiler para atraer a su próxima víctima.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/ab282d81-c931-4556-a77b-6916a95ab1e3"
+    },
+    {
+      "contentId": "722F7189374740EBA11C766BFEDD3F4F",
+      "name": "Meridian",
+      "contentType": "movie",
+      "score": 4.9,
+      "tags": "Drama, fantasía, terror",
+      "description": "Tras heredar un castillo gótico en Italia, una estadounidense se ve envuelta en un triángulo amoroso con dos hermanos de un circo ambulante.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/ca0f04bd-7b2e-430d-ac1e-c5f0fd92bbaa"
+    },
+    {
+      "contentId": "72D60222C7CE4C4783EF3C049BBDF82A",
+      "name": "Limbo",
+      "contentType": "movie",
+      "score": 5,
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/eade7347-74aa-46ea-aa1c-7d740a69fbad"
+    },
+    {
+      "contentId": "AAE187A9AD6F43A796B73F3485054D8F",
+      "name": "Los Herejes",
+      "contentType": "movie",
+      "score": 5,
+      "description": "Cuatro parejas en crisis asisten a un retiro interreligioso sobre el amor conyugal. Allí se enfrentan a la pregunta de qué es eso que llaman amor.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/1d997602-1893-49e0-bacc-bf10c7cc727e"
+    }
+  ],
+  "kids": [
+    {
+      "contentId": "C7949A69C39B494E9791E591968A5445",
+      "name": "Los mellizos Tuttle T1",
+      "alias": "Tuttle Twins S1",
+      "contentType": "teleplay",
+      "tags": "Animación, aventura, comedia, familiar",
+      "director": "Daniel Harmon, Jonny Vance",
+      "actorDisplay": "Jonny Vance, William Rubio, Natalie Madsen",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/24ef92dd-50a9-44e3-8ce4-dbc500500742"
+    },
+    {
+      "contentId": "821638B5E5C9429E8AC3C3759F7631EC",
+      "name": "Cascabeles",
+      "alias": "Jingle Bells",
+      "contentType": "movie",
+      "tags": "Animación, familiar",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/de0b4f7a-f41e-4582-863a-7576493e29b0.jpeg"
+    },
+    {
+      "contentId": "03F778F83EF14BF48B6C63D5BE2B0FC4",
+      "name": "Team Hot Wheels: Build the Epic Race",
+      "contentType": "movie",
+      "director": "Matt Danner, Dan Fraga",
+      "description": "Greasebeard y sus piratas se inscriben en la gran carrera. Con un saboteador entre sus filas, el equipo Hot Wheels debe encontrar la forma de detenerlos.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/c5159b7b-524b-4eca-b3ac-b17dd8b6c05d"
+    },
+    {
+      "contentId": "CDCBCAEC37C345E6B74747A0E6043273",
+      "name": "Doozie's Doghouse S1",
+      "contentType": "teleplay",
+      "director": "Traci Paige Johnson, Jennifer Twomey",
+      "description": "Doozie se adentra en su propia casita de perros y vive aventuras con Puggie y los demás cachorros.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/726a674a-8464-4403-8d19-493fce51b14c"
+    },
+    {
+      "contentId": "46A298382F8C45A8BB87F86FDC8C9D20",
+      "name": "The Loud House T10",
+      "alias": "The Loud House S10",
+      "contentType": "teleplay",
+      "director": "Chris Savino, Michael Rubiner",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/9429e71e-b2dd-40c6-810b-5f00f914991c"
+    },
+    {
+      "contentId": "BF0CBBD2B10C469C9EA5D050368D6CAE",
+      "name": "BeddyByes T1",
+      "alias": "BeddyByes S1",
+      "contentType": "teleplay",
+      "tags": "Animación, familiar",
+      "description": "MeMo y BaBa recorren el planeta BeddyByes y conocen a distintos personajes en un viaje tranquilo antes de dormir.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/64755e0e-d765-4b52-a508-648191389dd8"
+    },
+    {
+      "contentId": "F00B0C78170C4232B62A0AEB0B93BF4B",
+      "name": "Las aventuras de Pilar T1",
+      "contentType": "teleplay",
+      "actorDisplay": "Stephen Fry, Alex Marty, Rowan Alltraine",
+      "description": "A Pilar le encanta viajar y sueña con conocer todos los países del mundo.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/de20ea9a-dd61-4dd0-9b23-66416965c536"
+    },
+    {
+      "contentId": "602D4D43FA4D40A49F430778C0D020DD",
+      "name": "Pocoyo T4",
+      "alias": "Pocoyo S4",
+      "contentType": "teleplay",
+      "director": "Andy Yerkes, David Cantolla, Luis Gallego",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/7a4032be-e550-4fea-99a6-8d8baa53bc2e"
+    },
+    {
+      "contentId": "9454065EBFC547898A81EA68212AE613",
+      "name": "Talking Tom Heroes: Los superpoderosos T1",
+      "alias": "Talking Tom Heroes: Suddenly Super S1",
+      "contentType": "teleplay",
+      "tags": "Animación, cortometraje, acción, aventura, familiar, fantasía",
+      "description": "Un grupo de amigos se convierte en superhéroes. Tendrán que descubrir cómo usar sus poderes para salvar el día.",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/8ae71c48-bf6e-4baf-a45b-63f67b960fef"
+    }
+  ],
+  "other": [
+    {
+      "contentId": "E27715B7575F44EF8AD01DCA4B2A3DE1",
+      "name": "Mary and Max.",
+      "contentType": "movie",
+      "tags": "Animación, comedia, drama",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/44677112-59c4-4d3f-be54-0c174e065ef9"
+    },
+    {
+      "contentId": "48A372E047B544BE9128339B9C5DC305",
+      "name": "Kuromukuro T2",
+      "alias": "Kuromukuro S2",
+      "contentType": "teleplay",
+      "tags": "Animación, acción, ciencia ficción",
+      "director": "Toshiaki Kanbara",
+      "actorDisplay": "Johnny Yong Bosch, Keith Silverstein, Todd Haberkorn",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/587e8df7-b22a-48f5-ad95-5b8f90ac96d6"
+    },
+    {
+      "contentId": "4FCECBD53D734B888A16BA1C362B4F62",
+      "name": "As a Reincarnated Aristocrat, I'll Use My Appraisal Skill to Rise in the World T1",
+      "contentType": "teleplay",
+      "tags": "Animación, aventura, fantasía",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/4eae8d66-49c7-420c-8552-524946ea5523"
+    },
+    {
+      "contentId": "9C606B6A25F74FF5BCAFE53BD361B0F1",
+      "name": "Heat Guy J T1",
+      "alias": "Heat Guy J S1",
+      "contentType": "teleplay",
+      "tags": "Animación, acción, aventura, crimen, ciencia ficción",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/751b0913-5e22-4269-8d85-aa173430bbc2"
+    },
+    {
+      "contentId": "9200152D138149DFBA9871AB9AE1EBC1",
+      "name": "The Iceblade Sorcerer Shall Rule the World T1",
+      "alias": "Hyouken no Majutsushi ga Sekai wo Suberu S1",
+      "contentType": "teleplay",
+      "tags": "Animación, acción, aventura, fantasía",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/dd4f7ae6-a335-4a78-9e45-618ba6f93e42"
+    },
+    {
+      "contentId": "B5DBB69CA6B647BA86DE4466BDF79577",
+      "name": "Nande Koko ni Sensei ga!? T1",
+      "alias": "Nande Koko ni Sensei ga!? S1",
+      "contentType": "teleplay",
+      "tags": "Animación, cortometraje",
+      "posterUrl": "https://joqotx.p27i1en9.com/public/images/1c8bfb83-d0f3-4ed0-a087-e957e5364c01"
+    }
+  ]
+}

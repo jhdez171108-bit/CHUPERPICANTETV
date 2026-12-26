@@ -1,37 +1,70 @@
-# Integración Xuper → Stremio: análisis técnico
+﻿# Integración Xuper → Stremio
 
-## Hallazgo confirmado
+## Contexto: el complemento Xuper para Kino
 
-El complemento público Xuper para Kino no es un addon Stremio convencional. Su cliente se ejecuta dentro del runtime de Kino y depende de capacidades que ese runtime proporciona, en particular una API de identidad Telegram/Kino, almacenamiento propio y permisos declarados en el manifiesto del plugin. La autenticación del cliente se realiza con un desafío del servidor y una respuesta de identidad producida por el runtime Kino.
+El complemento público Xuper para Kino (`xuper-plugin/kino-plugin-xuper`) no es un addon Stremio convencional: su cliente se ejecuta dentro del runtime de Kino y depende de capacidades de ese runtime (identidad Telegram/Kino, almacenamiento propio y permisos declarados en el manifiesto del plugin).
 
-Stremio, en cambio, solicita por HTTP el manifiesto y los recursos `catalog`, `meta` y `stream`; no ejecuta el JavaScript del plugin Kino ni proporciona `kino.identity`, `kino.storage` o los permisos del manifiesto Kino. Referencias: documentación oficial del protocolo Stremio y del SDK:
+Stremio, en cambio, solicita por HTTP el manifiesto y los recursos `catalog`, `meta` y `stream`; no ejecuta JavaScript de plugins. Referencias:
 - https://stremio.github.io/stremio-addon-sdk/
 - https://stremio.github.io/stremio-addon-sdk/api/responses/manifest.html
 
-## Hallazgo del ZIP Xuper local
+Por eso la vía para Stremio es un backend HTTP propio que reproduzca la cadena que hace el cliente web Xuper (`xuper-web/js/app.js` + `js/api/xuper_api.js`) contra la API local del proxy (`xuper-proxy/local-portal.js`).
 
-El ZIP contiene un servidor Node.js completo con interfaz web, proxy, catálogo, gestor de licencias LIVE y gestor de reproducción HLS. También contiene un adaptador PortalCore local que usa un perfil/identidad de terminal preconfigurado. Esa identidad local no equivale a una autenticación individual de Kino ni constituye una API pública de autenticación para clientes Stremio.
+## Implementación 2.0 (reproducción real)
 
-Por tanto, no se debe exponer ese adaptador de identidad local como una API pública ni trasladar credenciales, sesiones capturadas, firmas o licencias privadas a un servicio compartido. El ZIP original debe permanecer privado.
+`backend/xuper-addon.mjs` es un único proceso público:
 
-## Arquitectura de destino
+```
+Stremio ──HTTPS──► addon (backend/xuper-addon.mjs, :8787)
+                     │  /manifest.json, /catalog, /meta, /stream
+                     │  /xuper/*  (proxy inverso de playlists, segmentos y portadas)
+                     ▼
+                   xuper-proxy/server.js (:8788, hijo, solo 127.0.0.1)
+                     │  API PortalCore local + firmador live/vod
+                     ▼
+                   portal Xuper (licencias, CDN, catálogo VOD)
+```
 
-1. Stremio solicita `/manifest.json`, `/catalog/tv/...`, `/meta/tv/...` y `/stream/tv/...`.
-2. El backend valida el ID de canal contra el catálogo público saneado.
-3. El proveedor debe autenticar al usuario mediante un mecanismo documentado y autorizado para clientes externos.
-4. El adaptador obtiene una URL de reproducción válida y autorizada para ese usuario.
-5. El backend responde con `{ "streams": [...] }`; si no existe autorización o fuente vigente, responde con una lista vacía.
+### Cadena TV en vivo
 
-## Bloqueo pendiente
+1. `POST /api/portalCore/v8/active` → sesión local `{userId, userToken, portalCode}`.
+2. `POST /api/portalCore/v4/startPlayLive {columnId: 76182, channelCode}` → `liveAddressList[]`.
+3. Se elige una señal `{playCode, license}` (primera completa; si no, primera licencia con el primer `playCode`).
+4. `POST /api/portalCore/v14/getSlbInfo {liveCodeList:[channelCode]}` → CDN `tag:"live"` con URL `sign_type=cfl` → `cdns: [{host, scheme, authBase}]`.
+5. `POST /xuper/live/openstream` → `{url: "/xuper/live/<sid>/playlist.m3u8"}`.
+6. Stremio recibe `https://<host>/xuper/live/<sid>/playlist.m3u8`; el addon reenvía la playlist y los segmentos al firmador (misma IP que pidió el token).
 
-En las fuentes examinadas no aparece un flujo público/documentado para que un cliente Stremio externo obtenga la identidad Kino ni para que un tercero intercambie esa identidad por una sesión Xuper. Sin ese contrato del proveedor, no hay una integración compatible que podamos implementar sin reproducir mecanismos privados del cliente Kino.
+### Cadena VOD (películas y series)
 
-La vía correcta es obtener del operador Xuper una API externa o un método de autorización compatible con Stremio. Una vez disponible, el adaptador de proveedor puede implementarse sin modificar el catálogo ni los IDs.
+1. `POST /api/portalCore/v10/startPlayVOD {contentId, seriesContentId}` → pistas en `episodeList[0].totalMovieList[].movieList[]`.
+2. Se ordenan las pistas (h264 y mp4 primero).
+3. `POST /api/portalCore/v14/getSlbInfo {liveCodeList:["masnew_live"]}` → CDN `tag:"vod"` con auth `tag:"free"` y `sign_type=cfl`.
+4. Copias `{main_addr|spared_addr}/vod/{contentId}_media.{ext}` → `POST /xuper/vod/openstream`.
+   - Primero copia directa (`hls:false`); si el borde solo tiene TS/H.265 responde 422 y se reintenta con `hls:true`.
+   - Resultado: `.../xuper/vod/<sid>/index.m3u8` (TS troceado por `#EXT-X-BYTERANGE`, el reproductor pide rangos) o `.../xuper/vod/<sid>/s/<copia>` (mp4 progresivo con `Range`).
+5. En series: `seriesContentId` es la temporada y `contentId` es el episodio. La ficha de temporada se pide con `v4/getItemData type:"0"` y sus episodios salen en `simpleProgramList[]`; las temporadas hermanas en `sameSeasonSeriesList[]`.
 
-## Estado del repositorio CHUPERPICANTETV
+### Catálogos y metadatos
 
-- Catálogo saneado: 1,034 canales, 1,034 códigos únicos.
-- Manifiesto, catálogo y metadatos: implementados en el backend Node.js.
-- Respuesta de streams: lista vacía por defecto; admite fuentes HTTPS autorizadas configuradas en el entorno.
-- Pruebas: adaptador de streams y endpoints HTTP locales.
-- GitHub Pages: solo publicación estática; no ejecuta el backend Node.js.
+- TV: `data/channels.json` (1,034 canales públicos) → `chuperpicante_<code>`.
+- Películas: `getNextColumns {columnCode:"masnew_movies"}` → fila `All` → `v3/getShelveData` paginado → filtro `contentType:"movie"` → `chupervod_m_<contentId>`.
+- Series: igual con `masnew_series`, fila `All`, filtro `contentType:"teleplay"` → `chupervod_s_<contentId>`.
+- `genre=<fila>` elige otra fila de la pestaña; `search=` usa `v3/searchByName`.
+- `v4/getItemData` da la ficha: película (`type:"1"`) o temporada de serie (`type:"0"`) con `simpleProgramList` y `sameSeasonSeriesList`.
+- Pósters: `/xuper/image?url=<póster>&w=&h=` (recodificado/caché del proxy).
+
+### Despliegue sin PC ni Render
+
+`.github/workflows/xuper-addon.yml` ejecuta el addon + proxy en un runner de GitHub y los publica con un túnel HTTPS (Cloudflare Tunnel con token, ngrok con dominio estático o túnel rápido de Cloudflare). Un job dura ~5 h 33 min; el cron `0 */5 * * *` encola el siguiente y mantiene el servicio. `ADDON_BASE_URL` es opcional: las URLs de stream se construyen con el `Host`/`X-Forwarded-Proto` de la petición.
+
+### Límites honestos
+
+- Tokens y licencias del CDN los emite el portal y pueden caducar o ser rechazados (`401/403`); el proxy los renueva automáticamente en memoria.
+- Los tokens están atados a IP: por eso Stremio siempre reproduce por `/xuper/...` del addon y no directo contra el CDN.
+- VOD en TS/H.265: hace falta un reproductor con HEVC.
+- Al reiniciar el job (cada ~5 h 33 min) las sesiones abiertas caducan; pulsar reproducir de nuevo pide una URL fresca.
+- El proxy y los catálogos de respaldo están versionados en el repo (`xuper-proxy/`, `tools/region-dumped/`); no contienen tokens, licencias ni contraseñas guardadas.
+
+## Versión anterior (solo catálogo)
+
+`backend/server.mjs` y GitHub Pages publican el catálogo estático (sin reproducción) y siguen disponibles para validar la instalación del manifiesto.

@@ -1,0 +1,124 @@
+﻿name: Xuper Addon 24/7 (TV, peliculas y series)
+
+# Mantiene el addon Stremio y el proxy Xuper corriendo en un runner de GitHub
+# y lo publica por un tunel HTTPS. Un job dura ~5 h 33 min (limite de GitHub:
+# 6 h) y el siguiente cron entra justo al terminar, sin depender de tu PC ni
+# de Render.
+#
+# Secretos opcionales (Settings > Secrets and variables > Actions):
+#   CLOUDFLARE_TUNNEL_TOKEN  tunel con nombre de Cloudflare (URL fija, p.ej.
+#                            https://xuper.tudominio.com -> http://localhost:8787)
+#   NGROK_AUTHTOKEN          ngrok (URL fija con NGROK_DOMAIN, plan gratuito)
+#   NGROK_DOMAIN             dominio estatico de ngrok, p.ej. mi-addon.ngrok-free.app
+#   ADDON_PUBLIC_URL         URL publica para mostrar y comprobar el manifiesto
+# Sin secretos usa un tunel rapido de Cloudflare (la URL cambia en cada job).
+
+on:
+  schedule:
+    - cron: '0 */5 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: xuper-addon-tunel
+  cancel-in-progress: false
+
+jobs:
+  servir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Probar backend
+        run: node --test backend/*.test.mjs
+
+      - name: Arrancar addon + proxy Xuper
+        env:
+          PORT: 8787
+          HOST: 127.0.0.1
+          XUPER_PROXY_PORT: 8788
+        run: |
+          nohup node backend/xuper-addon.mjs > addon.log 2>&1 &
+          echo $! > addon.pid
+          ok=0
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8787/health > /dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != "1" ]; then
+            echo "El addon no respondio:"; tail -n 60 addon.log; exit 1
+          fi
+          curl -fsS http://127.0.0.1:8787/health; echo
+
+      - name: Abrir tunel publico
+        env:
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
+        run: |
+          if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+            echo "Tunel: Cloudflare con nombre (URL fija configurada en el panel de Zero Trust)"
+            curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x cloudflared
+            nohup ./cloudflared tunnel run --token "$CLOUDFLARE_TUNNEL_TOKEN" > tunnel.log 2>&1 &
+          elif [ -n "$NGROK_AUTHTOKEN" ]; then
+            echo "Tunel: ngrok"
+            curl -fsSL -o ngrok.tgz https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz
+            tar xzf ngrok.tgz
+            ./ngrok config add-authtoken "$NGROK_AUTHTOKEN" > /dev/null
+            if [ -n "$NGROK_DOMAIN" ]; then
+              nohup ./ngrok http --url="$NGROK_DOMAIN" 8787 --log=stdout > tunnel.log 2>&1 &
+            else
+              nohup ./ngrok http 8787 --log=stdout > tunnel.log 2>&1 &
+            fi
+          else
+            echo "Tunel: rapido de Cloudflare (URL temporal; define CLOUDFLARE_TUNNEL_TOKEN o NGROK_AUTHTOKEN para una URL fija)"
+            curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x cloudflared
+            nohup ./cloudflared tunnel --url http://127.0.0.1:8787 > tunnel.log 2>&1 &
+          fi
+          for i in $(seq 1 30); do
+            grep -Eqo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log && break
+            sleep 1
+          done
+          echo 'URL detectada en el log del tunel (si aparece):'
+          grep -Eo 'https://[a-z0-9.-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok\.io|ngrok\.app)' tunnel.log | sort -u | head -3 || true
+          tail -n 15 tunnel.log || true
+
+      - name: Comprobar manifiesto publico
+        env:
+          ADDON_PUBLIC_URL: ${{ secrets.ADDON_PUBLIC_URL }}
+        run: |
+          if [ -n "$ADDON_PUBLIC_URL" ]; then
+            for i in $(seq 1 20); do
+              if curl -fsS "$ADDON_PUBLIC_URL/manifest.json" | head -c 400; then echo; echo "Manifiesto OK: $ADDON_PUBLIC_URL/manifest.json"; exit 0; fi
+              sleep 3
+            done
+            echo "No se pudo leer $ADDON_PUBLIC_URL/manifest.json (revisa el hostname del tunel)"; exit 1
+          else
+            echo "Sin secreto ADDON_PUBLIC_URL: no se comprueba la URL externa."
+          fi
+
+      - name: Mantener el servicio activo
+        run: |
+          echo "Addon activo. Duracion del job: ~5 h 33 min; el siguiente cron toma el relevo."
+          sleep 20000
+          echo "Cierre programado del job."
+
+      - name: Detener y mostrar registro
+        if: always()
+        run: |
+          kill "$(cat addon.pid 2>/dev/null)" 2>/dev/null || true
+          pkill -f 'xuper-proxy/server.js' 2>/dev/null || true
+          pkill -f cloudflared 2>/dev/null || true
+          pkill -f ngrok 2>/dev/null || true
+          echo '--- addon.log ---'
+          tail -n 50 addon.log 2>/dev/null || true
+          echo '--- tunnel.log ---'
+          tail -n 20 tunnel.log 2>/dev/null || true

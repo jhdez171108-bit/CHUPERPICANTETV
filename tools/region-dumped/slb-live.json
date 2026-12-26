@@ -1,0 +1,29 @@
+{
+  "nota": "Material bruto de estudio offline: entradas live (sign_type=cfl, tag free) del getSlbInfo capturado al APK vivo el 15-dic-2026 desde memoria del proceso (/proc/pid/mem). El host cfl sirve la senal; el token caduca (~4 h, invalidTime 14400).",
+  "origen": "memoria del proceso com.android.mgstv (pid 3363) via /proc/pid/mem",
+  "capturado": "2026-12-15T21:06:39Z",
+  "expired": 1797382923,
+  "client_ip": "181.66.184.31",
+  "cdn_list": [
+    {
+      "buss": "live",
+      "enable": 1,
+      "main_addr": "http://aluve.rdgqkfxio.com/v3/youshi/",
+      "spare_addr": "''",
+      "sign_type": "cfl",
+      "auths": [
+        "sign_type=cfl&spared_addr=&user_id=987426060&client_ip=181.66.184.31&dev_id=7e0f50e7&app_id=com.android.msandroid&main_addr=http://aluve.rdgqkfxio.com/v3/youshi/&link=cf&session_id=GHxLhBLMCMA&app_ver=49920&auth_id=987426060_com.android.msandroid__0&media_encrypted=0&expired=1797382923&tag=free&check_play_ip=true&token=A6D1BE7B571A16D0135EC1C846EC8BD7"
+      ]
+    },
+    {
+      "buss": "live",
+      "enable": 1,
+      "main_addr": "http://niguof.vynbszicd.com/v3/youshi/",
+      "spare_addr": "''",
+      "sign_type": "cfl",
+      "auths": [
+        "sign_type=cfl&spared_addr=&user_id=987426060&client_ip=181.66.184.31&dev_id=7e0f50e7&app_id=com.android.msandroid&main_addr=http://niguof.vynbszicd.com/v3/youshi/&link=cf&session_id=WvGAEmxFNrQW&app_ver=49920&auth_id=987426060_com.android.msandroid__0&media_encrypted=0&expired=1797382923&tag=free&check_play_ip=true&token=BA7FD00FB47612BB85192484A1CA59CC"
+      ]
+    }
+  ]
+}

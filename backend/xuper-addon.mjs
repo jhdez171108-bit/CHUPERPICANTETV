@@ -1,0 +1,657 @@
+﻿/**
+ * Addon Stremio CHUPERPICANTETV con reproducción real (TV en vivo, películas
+ * y series) usando el proxy Xuper local.
+ *
+ * Un solo proceso público:
+ *   - /manifest.json, /catalog/..., /meta/..., /stream/... (protocolo Stremio)
+ *   - /xuper/...  → proxy inverso a xuper-proxy/server.js (playlists, segmentos,
+ *     portadas y gateway VOD firmados por el proxy).
+ *
+ * El proxy Xuper se arranca como hijo en 127.0.0.1:XUPER_PROXY_PORT (8788) y
+ * conserva en memoria la sesión, licencias y tokens del CDN. El addon solo
+ * pide la señal al proxy y devuelve la URL pública del firmador.
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createXuperResolver, parseDurationSeconds } from './xuper-upstream.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const channelsPath = path.join(root, 'data', 'channels.json');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '0.0.0.0';
+const PROXY_PORT = Number(process.env.XUPER_PROXY_PORT || 8788);
+const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' + PROXY_PORT)).replace(/\/$/, '');
+const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
+
+const ADDON_ID = 'com.chuperpicantetv.live';
+const ADDON_VERSION = '2.0.0';
+const LIVE_CATALOG_ID = 'chuperpicantetv_live';
+const PREFIX_LIVE = 'chuperpicante_';
+const PREFIX_MOVIE = 'chupervod_m_';
+const PREFIX_SERIES = 'chupervod_s_';
+const CATALOG_PAGE = 50;
+const TV_CATALOG_PAGE = 100;
+// El portal identifica las fichas de serie con type '0' en v4/getItemData
+// (las películas van con '1').
+const SERIES_ITEM_TYPE = '0';
+const MOVIE_ITEM_TYPE = '1';
+
+// Catálogos VOD: cada uno se alimenta de la pestaña equivalente del catálogo
+// Xuper. La fila «All/Todos» da el listado completo; `genre` elige otra fila.
+const VOD_CATALOGS = [
+  { type: 'movie', id: 'chuperpicantetv_peliculas', name: 'CHUPERPICANTETV · Películas', tab: 'movies', contentType: 'movie', portalType: '1' },
+  { type: 'series', id: 'chuperpicantetv_series', name: 'CHUPERPICANTETV · Series', tab: 'series', contentType: 'teleplay', portalType: '0' }
+];
+const catalogsById = new Map(VOD_CATALOGS.map(def => [def.type + ':' + def.id, def]));
+
+const resolver = createXuperResolver({ baseUrl: PROXY_URL, logger: message => console.log(message) });
+
+const channels = readChannels();
+const channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+
+const tabCache = new Map();
+const genreCache = new Map();
+const listCache = new Map();
+const searchCache = new Map();
+const streamCache = new Map();
+const CACHE_LIMIT = 600;
+
+function readChannels() {
+  const rows = JSON.parse(fs.readFileSync(channelsPath, 'utf8'));
+  if (!Array.isArray(rows)) throw new Error('data/channels.json debe ser un arreglo');
+  return rows.filter(c => c && typeof c.code === 'string' && typeof c.name === 'string');
+}
+
+function makeChannelId(code) {
+  return PREFIX_LIVE + String(code).replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+function safeDecode(value) {
+  try { return decodeURIComponent(String(value || '')); } catch { return String(value || ''); }
+}
+
+function stripUndefined(object) {
+  return Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined && value !== null && value !== ''));
+}
+
+function splitList(value) {
+  return String(value || '').split(',').map(part => part.trim()).filter(Boolean);
+}
+
+function remember(cache, key, value) {
+  cache.set(key, value);
+  if (cache.size > CACHE_LIMIT) {
+    const first = cache.keys().next().value;
+    cache.delete(first);
+  }
+}
+
+function baseFromRequest(req) {
+  if (BASE_URL_OVERRIDE) return BASE_URL_OVERRIDE;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || ('127.0.0.1:' + PORT)).split(',')[0].trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = forwardedProto || (/^(localhost|127\.|\[::1\])/i.test(host) ? 'http' : 'https');
+  return proto + '://' + host;
+}
+
+function imageUrl(base, posterUrl, width, height) {
+  if (!posterUrl || !/^https:\/\//i.test(String(posterUrl))) return '';
+  return base + '/xuper/image?url=' + encodeURIComponent(posterUrl) + '&w=' + width + '&h=' + height;
+}
+
+/* ------------------------------------------------------------------ */
+/* Catálogo Xuper (pestañas, filas, fichas, búsqueda)                   */
+/* ------------------------------------------------------------------ */
+
+async function tabRows(tab) {
+  const cached = tabCache.get(tab);
+  if (cached && cached.expiresAt > Date.now()) return cached.rows;
+  const rows = await resolver.getTab(tab);
+  remember(tabCache, tab, { rows, expiresAt: Date.now() + 10 * 60 * 1000 });
+  return rows;
+}
+
+async function genresForTab(tab) {
+  const cached = genreCache.get(tab);
+  if (cached && cached.expiresAt > Date.now()) return cached.genres;
+  let genres = [];
+  try {
+    const rows = await withTimeout(tabRows(tab), 6000, []);
+    genres = rows
+      .filter(row => row && row.columnId && row.name && !/^(all|todas|todos)$/i.test(String(row.name).trim()))
+      .map(row => String(row.name).trim())
+      .slice(0, 40);
+  } catch { genres = []; }
+  remember(genreCache, tab, { genres, expiresAt: Date.now() + 30 * 60 * 1000 });
+  return genres;
+}
+
+function withTimeout(promise, ms, fallback) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms); })
+  ]);
+}
+
+async function columnForCatalog(def, genre) {
+  const rows = await tabRows(def.tab);
+  const usable = rows.filter(row => row && row.columnId);
+  if (genre) {
+    const wanted = String(genre).trim().toLowerCase();
+    const match = usable.find(row => String(row.name || '').trim().toLowerCase() === wanted);
+    return match ? Number(match.columnId) : 0;
+  }
+  const all = usable.find(row => /^(all|todas|todos)$/i.test(String(row.name || '').trim()));
+  if (all) return Number(all.columnId);
+  const first = usable.find(row => Array.isArray(row.assetList) && row.assetList.length);
+  return first ? Number(first.columnId) : 0;
+}
+
+// Lista filtrada y paginada estable: acumula páginas del portal y entrega
+// exactamente a partir de `skip`, aunque la fila mezcle películas y series.
+async function catalogItems(columnId, contentType, skip, limit) {
+  const key = columnId + '|' + contentType;
+  let entry = listCache.get(key);
+  if (!entry || Date.now() - entry.fetchedAt > 5 * 60 * 1000) {
+    entry = { items: [], nextPage: 1, hasMore: true, fetchedAt: Date.now() };
+    remember(listCache, key, entry);
+  }
+  const seen = entry.seen || (entry.seen = new Set(entry.items.map(item => item.contentId)));
+  while (entry.items.length < skip + limit && entry.hasMore) {
+    const page = await resolver.getShelve(columnId, entry.nextPage, 100);
+    entry.nextPage += 1;
+    if (!page.assetList.length || !page.hasMore) entry.hasMore = false;
+    for (const asset of page.assetList) {
+      if (!asset || !asset.contentId || seen.has(asset.contentId)) continue;
+      if (contentType && asset.contentType !== contentType) continue;
+      seen.add(asset.contentId);
+      entry.items.push(asset);
+    }
+  }
+  return entry.items.slice(skip, skip + limit);
+}
+
+async function searchItems(query, contentType, skip, limit) {
+  const key = (String(query).toLowerCase() + '|' + contentType).slice(0, 200);
+  let entry = searchCache.get(key);
+  if (!entry || Date.now() - entry.fetchedAt > 3 * 60 * 1000) {
+    entry = { items: [], seen: new Set(), nextPage: 1, total: Infinity, fetchedAt: Date.now() };
+    remember(searchCache, key, entry);
+  }
+  const PAGE = 50;
+  while (entry.items.length < skip + limit && entry.nextPage <= 10) {
+    if (entry.nextPage > 1 && (entry.nextPage - 1) * PAGE >= entry.total) break;
+    const page = await resolver.search(query, entry.nextPage, PAGE);
+    entry.nextPage += 1;
+    entry.total = page.totalSize;
+    if (!page.items.length) break;
+    for (const item of page.items) {
+      if (!item || !item.contentId || entry.seen.has(item.contentId)) continue;
+      if (contentType && item.contentType !== contentType) continue;
+      entry.seen.add(item.contentId);
+      entry.items.push(item);
+    }
+  }
+  return entry.items.slice(skip, skip + limit);
+}
+
+function catalogMeta(def, asset, base) {
+  if (!asset || !asset.contentId) return null;
+  const isSeries = def.type === 'series';
+  const poster = imageUrl(base, asset.posterUrl, 300, 450);
+  return stripUndefined({
+    id: (isSeries ? PREFIX_SERIES : PREFIX_MOVIE) + asset.contentId,
+    type: def.type,
+    name: String(asset.name || 'Sin título'),
+    poster,
+    releaseInfo: asset.releaseTime ? String(asset.releaseTime).slice(0, 4) : undefined,
+    description: asset.description ? String(asset.description).slice(0, 600) : undefined
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Metadatos (película / serie)                                        */
+/* ------------------------------------------------------------------ */
+
+async function movieMeta(base, contentId) {
+  const asset = await resolver.getItem(contentId, MOVIE_ITEM_TYPE);
+  if (!asset || !asset.contentId) return null;
+  const poster = imageUrl(base, asset.posterUrl, 300, 450);
+  const background = imageUrl(base, asset.posterUrl, 1280, 720);
+  return stripUndefined({
+    id: PREFIX_MOVIE + asset.contentId,
+    type: 'movie',
+    name: String(asset.name || 'Sin título'),
+    poster,
+    background,
+    description: asset.description || asset.alias || '',
+    releaseInfo: asset.releaseTime ? String(asset.releaseTime).slice(0, 4) : undefined,
+    runtime: asset.duration || undefined,
+    genres: splitList(asset.tags).length ? splitList(asset.tags) : undefined,
+    cast: splitList(asset.actorDisplay).length ? splitList(asset.actorDisplay) : undefined,
+    director: splitList(asset.director).length ? splitList(asset.director) : undefined,
+    imdbRating: asset.score ? String(asset.score) : undefined
+  });
+}
+
+// Temporadas de una serie: la ficha propia más las de sameSeasonSeriesList,
+// cada una con sus episodios (simpleProgramList).
+async function seriesSeasons(asset) {
+  const ownId = String(asset.contentId || '');
+  const related = Array.isArray(asset.sameSeasonSeriesList) ? asset.sameSeasonSeriesList : [];
+  const entries = related
+    .filter(entry => entry && entry.contentId)
+    .map(entry => ({ contentId: String(entry.contentId), seasonNumber: Number(entry.seasonNumber) || 0 }));
+  if (!entries.some(entry => entry.contentId === ownId)) {
+    entries.unshift({ contentId: ownId, seasonNumber: 0 });
+  }
+  const seasons = await Promise.all(entries.slice(0, 40).map(async entry => {
+    if (entry.contentId === ownId) {
+      return { seasonNumber: entry.seasonNumber > 0 ? entry.seasonNumber : 1, contentId: ownId, episodes: Array.isArray(asset.simpleProgramList) ? asset.simpleProgramList : [] };
+    }
+    const relatedAsset = await resolver.getItem(entry.contentId, SERIES_ITEM_TYPE).catch(() => null);
+    return {
+      seasonNumber: entry.seasonNumber > 0 ? entry.seasonNumber : 1,
+      contentId: entry.contentId,
+      episodes: relatedAsset && Array.isArray(relatedAsset.simpleProgramList) ? relatedAsset.simpleProgramList : []
+    };
+  }));
+  seasons.sort((a, b) => a.seasonNumber - b.seasonNumber);
+  return seasons;
+}
+
+function sortedEpisodes(episodes) {
+  return episodes.slice().sort((a, b) => (Number(a.seriesNumber) || 0) - (Number(b.seriesNumber) || 0));
+}
+
+function episodeNumber(episode, index) {
+  const number = Number(episode && episode.seriesNumber);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : index + 1;
+}
+
+async function seriesMeta(base, contentId) {
+  const asset = await resolver.getItem(contentId, SERIES_ITEM_TYPE);
+  if (!asset || !asset.contentId) return null;
+  const id = PREFIX_SERIES + asset.contentId;
+  const seasons = await seriesSeasons(asset);
+  const videos = [];
+  for (const season of seasons) {
+    sortedEpisodes(season.episodes).forEach((episode, index) => {
+      if (!episode || !episode.contentId) return;
+      const number = episodeNumber(episode, index);
+      videos.push(stripUndefined({
+        id: id + ':' + season.seasonNumber + ':' + number,
+        season: season.seasonNumber,
+        episode: number,
+        title: episode.name || ('Episodio ' + number),
+        thumbnail: episode.posterUrl ? imageUrl(base, episode.posterUrl, 640, 360) : undefined
+      }));
+    });
+  }
+  const poster = imageUrl(base, asset.posterUrl, 300, 450);
+  const background = imageUrl(base, asset.posterUrl, 1280, 720);
+  return stripUndefined({
+    id,
+    type: 'series',
+    name: String(asset.name || 'Sin título'),
+    poster,
+    background,
+    description: asset.description || asset.alias || '',
+    releaseInfo: asset.releaseTime ? String(asset.releaseTime).slice(0, 4) : undefined,
+    genres: splitList(asset.tags).length ? splitList(asset.tags) : undefined,
+    cast: splitList(asset.actorDisplay).length ? splitList(asset.actorDisplay) : undefined,
+    director: splitList(asset.director).length ? splitList(asset.director) : undefined,
+    imdbRating: asset.score ? String(asset.score) : undefined,
+    videos
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Streams                                                             */
+/* ------------------------------------------------------------------ */
+
+function cachedStream(key) {
+  const hit = streamCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) { streamCache.delete(key); return null; }
+  return hit.value;
+}
+
+function rememberStream(key, value, seconds) {
+  const ttl = Math.max(45, Math.min(Number(seconds) || 300, 900) - 30);
+  remember(streamCache, key, { value, expiresAt: Date.now() + ttl * 1000 });
+}
+
+async function liveStream(channel) {
+  const key = 'live:' + channel.code;
+  let resolved = cachedStream(key);
+  if (!resolved) {
+    const opened = await resolver.openLive(channel.code);
+    resolved = { url: opened.url, kind: opened.kind };
+    rememberStream(key, resolved, opened.seconds);
+  }
+  return resolved;
+}
+
+async function vodStream(contentId, seriesContentId, durationSeconds) {
+  const key = 'vod:' + contentId + '|' + (seriesContentId || '');
+  let resolved = cachedStream(key);
+  if (!resolved) {
+    const opened = await resolver.openVod({ contentId, seriesContentId, durationSeconds });
+    resolved = { url: opened.url, kind: opened.kind };
+    rememberStream(key, resolved, opened.seconds);
+  }
+  return resolved;
+}
+
+// `chupervod_s_<contentId>:<temporada>:<episodio>` → episodio real del portal.
+async function resolveSeriesEpisode(contentId, seasonNumber, episodeNo) {
+  const asset = await resolver.getItem(contentId, SERIES_ITEM_TYPE);
+  if (!asset) return null;
+  const seasons = await seriesSeasons(asset);
+  if (!seasons.length) return null;
+  const season = seasons.find(item => item.seasonNumber === seasonNumber) || seasons[0];
+  const episodes = sortedEpisodes(season.episodes.filter(episode => episode && episode.contentId));
+  if (!episodes.length) return null;
+  const episode = episodes.find(item => episodeNumber(item, episodes.indexOf(item)) === episodeNo) || episodes[episodeNo - 1];
+  if (!episode) return null;
+  return { episodeContentId: String(episode.contentId), seasonContentId: season.contentId, episodeName: episode.name || asset.name, asset };
+}
+
+/* ------------------------------------------------------------------ */
+/* Manifest                                                            */
+/* ------------------------------------------------------------------ */
+
+let manifestCache = { base: '', manifest: null, expiresAt: 0 };
+
+async function buildManifest(base) {
+  if (manifestCache.manifest && manifestCache.base === base && manifestCache.expiresAt > Date.now()) return manifestCache.manifest;
+  const vodCatalogs = await Promise.all(VOD_CATALOGS.map(async def => {
+    const genres = await genresForTab(def.tab);
+    const extra = [];
+    if (genres.length) extra.push({ name: 'genre', options: genres, isRequired: false });
+    extra.push({ name: 'search', isRequired: false });
+    extra.push({ name: 'skip', isRequired: false });
+    return { type: def.type, id: def.id, name: def.name, extra };
+  }));
+  const manifest = stripUndefined({
+    id: ADDON_ID,
+    version: ADDON_VERSION,
+    name: 'CHUPERPICANTETV',
+    description: 'TV en vivo, películas y series (Xuper).',
+    logo: base + '/logo.svg',
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['tv', 'movie', 'series'],
+    idPrefixes: [PREFIX_LIVE, 'chupervod_'],
+    catalogs: [
+      { type: 'tv', id: LIVE_CATALOG_ID, name: 'CHUPERPICANTETV · TV en vivo', extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }] },
+      ...vodCatalogs
+    ]
+  });
+  manifestCache = { base, manifest, expiresAt: Date.now() + 10 * 60 * 1000 };
+  return manifest;
+}
+
+/* ------------------------------------------------------------------ */
+/* Handler HTTP                                                        */
+/* ------------------------------------------------------------------ */
+
+const LOGO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#101010"/><path d="M110 150h292v58H110zm0 77h292v58H110zm0 77h190v58H110z" fill="#d5ae55"/><text x="256" y="425" text-anchor="middle" font-family="Arial,sans-serif" font-size="42" font-weight="bold" fill="#fff">CHUPER</text></svg>';
+
+function sendJson(req, res, status, value) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff'
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+function parseExtra(rawExtra, searchParams) {
+  const out = {};
+  if (rawExtra) {
+    for (const part of rawExtra.split('&')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      out[safeDecode(part.slice(0, eq))] = safeDecode(part.slice(eq + 1));
+    }
+  }
+  for (const name of ['skip', 'genre', 'search']) {
+    if (out[name] === undefined && searchParams.has(name)) out[name] = searchParams.get(name);
+  }
+  const skip = Number(out.skip);
+  return { skip: Number.isFinite(skip) && skip > 0 ? Math.floor(skip) : 0, genre: out.genre || '', search: out.search || '' };
+}
+
+async function handleCatalog(req, res, base, type, catalogId, rawExtra, searchParams) {
+  const extra = parseExtra(rawExtra, searchParams);
+  if (type === 'tv' && catalogId === LIVE_CATALOG_ID) {
+    let rows = channels;
+    if (extra.search) {
+      const wanted = extra.search.toLowerCase();
+      rows = rows.filter(channel => channel.name.toLowerCase().includes(wanted));
+    }
+    const metas = rows.slice(extra.skip, extra.skip + TV_CATALOG_PAGE).map(channel => stripUndefined({
+      id: makeChannelId(channel.code),
+      type: 'tv',
+      name: channel.name,
+      poster: imageUrl(base, channel.logo, 240, 240),
+      description: 'Canal de televisión en vivo'
+    }));
+    return sendJson(req, res, 200, { metas });
+  }
+  const def = catalogsById.get(type + ':' + catalogId);
+  if (!def) return sendJson(req, res, 404, { metas: [], error: 'catalog_not_found' });
+  let assets = [];
+  if (extra.search) {
+    assets = await searchItems(extra.search, def.contentType, extra.skip, CATALOG_PAGE);
+  } else {
+    const columnId = await columnForCatalog(def, extra.genre);
+    if (columnId) assets = await catalogItems(columnId, def.contentType, extra.skip, CATALOG_PAGE);
+  }
+  const metas = assets.map(asset => catalogMeta(def, asset, base)).filter(Boolean);
+  return sendJson(req, res, 200, { metas });
+}
+
+async function handleMeta(req, res, base, type, id) {
+  let meta = null;
+  if (type === 'tv') {
+    const channel = channelsById.get(id);
+    if (channel) {
+      meta = stripUndefined({
+        id: makeChannelId(channel.code),
+        type: 'tv',
+        name: channel.name,
+        poster: imageUrl(base, channel.logo, 300, 300),
+        description: 'Canal de televisión en vivo'
+      });
+    }
+  } else if (type === 'movie' && id.startsWith(PREFIX_MOVIE)) {
+    meta = await movieMeta(base, id.slice(PREFIX_MOVIE.length));
+  } else if (type === 'series' && id.startsWith(PREFIX_SERIES)) {
+    const contentId = id.slice(PREFIX_SERIES.length).split(':')[0];
+    meta = await seriesMeta(base, contentId);
+    if (meta) meta.id = id;
+  }
+  if (!meta) return sendJson(req, res, 404, { meta: null });
+  return sendJson(req, res, 200, { meta });
+}
+
+async function handleStream(req, res, base, type, id) {
+  const streams = [];
+  try {
+    if (type === 'tv') {
+      const channel = channelsById.get(id);
+      if (channel) {
+        const resolved = await liveStream(channel);
+        streams.push(stripUndefined({
+          name: 'CHUPERPICANTETV',
+          title: channel.name + ' · En vivo',
+          description: 'Xuper · TV en vivo (' + (resolved.kind === 'hls' ? 'HLS' : 'Directo') + ')',
+          url: base + resolved.url,
+          behaviorHints: { notWebReady: false }
+        }));
+      }
+    } else if (type === 'movie' && id.startsWith(PREFIX_MOVIE)) {
+      const contentId = id.slice(PREFIX_MOVIE.length);
+      const asset = await resolver.getItem(contentId, MOVIE_ITEM_TYPE).catch(() => null);
+      const durationSeconds = parseDurationSeconds(asset && asset.duration);
+      const resolved = await vodStream(contentId, '', durationSeconds);
+      streams.push(stripUndefined({
+        name: 'CHUPERPICANTETV',
+        title: String((asset && asset.name) || 'Película') + ' · ' + (resolved.kind === 'hls' ? 'HLS' : 'Directo'),
+        description: 'Xuper · Película',
+        url: base + resolved.url,
+        behaviorHints: { notWebReady: false }
+      }));
+    } else if (type === 'series' && id.startsWith(PREFIX_SERIES)) {
+      const rest = id.slice(PREFIX_SERIES.length);
+      const parts = rest.split(':');
+      const contentId = parts[0];
+      const seasonNumber = Number(parts[1]) || 1;
+      const episodeNo = Number(parts[2]) || 1;
+      const episode = await resolveSeriesEpisode(contentId, seasonNumber, episodeNo);
+      if (episode) {
+        const durationSeconds = parseDurationSeconds(episode.asset && episode.asset.duration);
+        const resolved = await vodStream(episode.episodeContentId, episode.seasonContentId, durationSeconds);
+        streams.push(stripUndefined({
+          name: 'CHUPERPICANTETV',
+          title: (episode.episodeName || episode.asset.name || 'Serie') + ' · ' + (resolved.kind === 'hls' ? 'HLS' : 'Directo'),
+          description: 'Xuper · Serie T' + seasonNumber + 'E' + episodeNo,
+          url: base + resolved.url,
+          behaviorHints: { notWebReady: false }
+        }));
+      }
+    }
+  } catch (error) {
+    console.error('[xuper-addon] stream ' + type + ' falló: ' + (error && error.message ? error.message : 'error'));
+  }
+  return sendJson(req, res, 200, { streams });
+}
+
+function proxyToXuper(req, res) {
+  const target = new URL(req.url, PROXY_URL);
+  const headers = {};
+  for (const name of ['content-type', 'range', 'accept', 'if-none-match', 'content-length']) {
+    if (req.headers[name] !== undefined) headers[name] = req.headers[name];
+  }
+  const upstream = http.request(target, { method: req.method, headers }, upstreamRes => {
+    const out = {};
+    for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'etag', 'last-modified', 'location']) {
+      if (upstreamRes.headers[name] !== undefined) out[name] = upstreamRes.headers[name];
+    }
+    res.writeHead(upstreamRes.statusCode || 502, out);
+    if (req.method === 'HEAD') { upstreamRes.resume(); res.end(); return; }
+    upstreamRes.pipe(res);
+  });
+  upstream.on('error', () => {
+    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('proxy Xuper no disponible');
+  });
+  req.on('aborted', () => upstream.destroy());
+  req.pipe(upstream);
+}
+
+async function handleRequest(req, res) {
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-methods', 'GET, POST, HEAD, OPTIONS');
+  res.setHeader('access-control-allow-headers', 'Content-Type, Range');
+  res.setHeader('access-control-expose-headers', 'Content-Range, Content-Length, Accept-Ranges');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+  const url = new URL(req.url, 'http://localhost');
+  const rawPath = url.pathname;
+  if (rawPath.startsWith('/xuper/')) return proxyToXuper(req, res);
+
+  const base = baseFromRequest(req);
+  if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(req, res, 405, { error: 'method_not_allowed' });
+
+  if (rawPath === '/health') {
+    return sendJson(req, res, 200, { status: 'ok', addon: 'CHUPERPICANTETV', version: ADDON_VERSION, channelCount: channels.length, proxy: PROXY_URL });
+  }
+  if (rawPath === '/logo.svg') {
+    res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400' });
+    return res.end(req.method === 'HEAD' ? undefined : LOGO_SVG);
+  }
+  if (rawPath === '/' || rawPath === '/index.html') {
+    const html = '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHUPERPICANTETV</title>'
+      + '<style>body{margin:0;background:#0b0b0b;color:#f4f4f4;font:16px system-ui;display:grid;min-height:100vh;place-items:center}main{max-width:640px;padding:32px;border:1px solid #80652d;border-radius:18px;background:#151515}h1{color:#d7b35b;letter-spacing:.08em}code{color:#e5c878;overflow-wrap:anywhere}</style></head>'
+      + '<body><main><h1>CHUPERPICANTETV</h1><p>Addon Stremio: TV en vivo, películas y series (Xuper).</p>'
+      + '<p>Instálalo en Stremio con la URL del manifiesto:</p><p><code>' + base + '/manifest.json</code></p></main></body></html>';
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(req.method === 'HEAD' ? undefined : html);
+  }
+  if (rawPath === '/manifest.json') return sendJson(req, res, 200, await buildManifest(base));
+
+  const catalogMatch = /^\/catalog\/(tv|movie|series)\/([^/]+?)(?:\/(.+?))?\.json$/.exec(rawPath);
+  if (catalogMatch) {
+    return handleCatalog(req, res, base, catalogMatch[1], safeDecode(catalogMatch[2]), catalogMatch[3], url.searchParams);
+  }
+  const metaMatch = /^\/meta\/(tv|movie|series)\/(.+)\.json$/.exec(rawPath);
+  if (metaMatch) return handleMeta(req, res, base, metaMatch[1], safeDecode(metaMatch[2]));
+  const streamMatch = /^\/stream\/(tv|movie|series)\/(.+)\.json$/.exec(rawPath);
+  if (streamMatch) return handleStream(req, res, base, streamMatch[1], safeDecode(streamMatch[2]));
+
+  return sendJson(req, res, 404, { error: 'not_found' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Proxy Xuper como proceso hijo                                       */
+/* ------------------------------------------------------------------ */
+
+let proxyChild = null;
+let shuttingDown = false;
+
+function startProxy() {
+  if (process.env.XUPER_ADDON_NO_PROXY === '1') return;
+  const entry = path.join(root, 'xuper-proxy', 'server.js');
+  if (!fs.existsSync(entry)) {
+    console.error('[xuper-addon] falta xuper-proxy/server.js; se usa XUPER_UPSTREAM_URL=' + PROXY_URL);
+    return;
+  }
+  const env = { ...process.env, XUPER_PROXY_PORT: String(PROXY_PORT), XUPER_PROXY_BIND: '127.0.0.1' };
+  proxyChild = spawn(process.execPath, [entry], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  proxyChild.stdout.on('data', chunk => process.stdout.write(chunk));
+  proxyChild.stderr.on('data', chunk => process.stderr.write(chunk));
+  proxyChild.on('exit', (code, signal) => {
+    if (shuttingDown) return;
+    console.error('[xuper-addon] proxy Xuper terminó (' + (signal || code) + '); reiniciando en 2 s');
+    setTimeout(() => { if (!shuttingDown) startProxy(); }, 2000);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  handleRequest(req, res).catch(error => {
+    console.error('[xuper-addon] error en ' + String(req.url || '').split('?')[0] + ': ' + (error && error.message ? error.message : 'desconocido'));
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ streams: [], metas: [], error: 'internal_error' }));
+    } else {
+      res.end();
+    }
+  });
+});
+
+startProxy();
+server.listen(PORT, HOST, () => {
+  console.log('[CHUPERPICANTETV] addon + proxy Xuper escuchando en http://' + HOST + ':' + PORT +
+    ' (proxy interno ' + PROXY_URL + ')');
+  console.log('[CHUPERPICANTETV] ' + channels.length + ' canales en vivo; ' + VOD_CATALOGS.length + ' catálogos VOD');
+});
+
+function shutdown() {
+  shuttingDown = true;
+  try { if (proxyChild) proxyChild.kill('SIGTERM'); } catch { /* ya terminó */ }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

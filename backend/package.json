@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "chuperpicantetv-backend",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
+    "xuper": "node xuper-addon.mjs",
     "test": "node --test"
   }
 }

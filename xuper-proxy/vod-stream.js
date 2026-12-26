@@ -1,0 +1,639 @@
+/**
+ * Sesiones de reproducción VOD (Xuper Web): passthrough de copias firmadas.
+ *
+ * Las copias VOD del portal NO se re-firman por petición (al contrario que
+ * el vivo): el CDN acepta el Content-Auth EXACTO que `v14/getSlbInfo` entrega
+ * en `cdn_list[].url_list[]` (tag «vod», url «free») junto con el
+ * Content-License de la propia pista. Como un `<video>` web no puede añadir
+ * cabeceras, el backend mismo-origen medieval el tramo:
+ *
+ *   POST /xuper/vod/openstream                       → { url, seconds, kind }
+ *   GET  /xuper/vod/{sid}/s/{url en base64url}       → bytes con cabeceras
+ *   GET  /xuper/vod/{sid}/index.m3u8                 → playlist HLS por rangos
+ *                                                       (copias ts + hls.js)
+ *
+ * La app calcula las copias (contrato del cliente de referencia: pistas
+ * ordenadas h264/mp4; cada CDN su auth; main_addr/spared_addr), las entrega
+ * aquí (SÓLO memoria, TTL del propio auth) y reproduce la primera URL local.
+ */
+'use strict';
+
+var http = require('http');
+var https = require('https');
+var crypto = require('crypto');
+var liveSign = require('./live-sign');
+
+var COPIES_LIMIT = 8;             // copias máximo por sesión
+var OPEN_BODY_LIMIT = 16 * 1024;  // 16 KiB
+var UPSTREAM_TIMEOUT_MS = 20000;
+var MAX_REDIRECTS = 2;
+// Sondeo de la variante mp4 ante copias ts/h265 (portal masnew): el total
+// está acotado para no andar a ciegas por el CDN; cada sondeo pide 8 bytes
+// (los cuatro del tamaño de caja y el mago `ftyp`).
+var VARIANT_PROBE_LIMIT = 4;
+var VARIANT_PROBE_RANGE = 'bytes=0-7';
+var VARIANT_PROBE_TIMEOUT_MS = 5000;
+
+// Playlist HLS para copias ts (hls.js demuxa MPEG-TS y el navegador decodifica
+// HEVC con hardware): la sesión entrega `index.m3u8` con la MISMA copia ts
+// troceada en rangos virtuales `#EXT-X-BYTERANGE` — el passthrough Range/206
+// existente sirve cada trozo tal cual, así que hls.js descarga progresivo,
+// demuxa y llena el MSE sin buffer entero en RAM. El tamaño real del archivo
+// se mide UNA vez con un `Range: bytes=0-1` (Content-Range del 206) y la
+// playlist se cachea en la sesión.
+var HLS_CHUNK_MIN_BYTES = 4 * 1024 * 1024;
+var HLS_CHUNK_TARGET = 4000;          // techo de trozos: sube el trozo, no la playlist
+// Duración de un título sin dato del portal: estimación por bitrate de una
+// señal H.265 IPTV media. Sólo afecta al mapeo del seek (EXTINF), no a los
+// bytes servidos.
+var TS_ESTIMATED_BITRATE_BPS = 3750000;
+
+// Literales de cabecera CDN para VOD (el User-Agent del media, no el okhttp
+// del portal, como demuestra el cliente de referencia; el App/App-Version
+// del dispositivo van con los mismos literales que el resto del port).
+var VOD_HEADERS = {
+    'User-Agent': 'Ranger/4.9.4-17294ac0',
+    'App': 'com.android.msandroid',
+    'App-Version': '49902'
+};
+
+function clampNumber(value, min, max, fallback) {
+    var n = Math.trunc(Number(value));
+    if (!isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+function base64UrlEncode(value) {
+    return Buffer.from(value, 'utf8').toString('base64')
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(value) {
+    var b64 = String(value).replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    return Buffer.from(b64, 'base64').toString('utf8');
+}
+
+// Even absolute http(s) URL with its host -> route lives here.
+function absoluteHttpUrl(value) {
+    var text = String(value || '');
+    var m = /^https?:\/\//i.exec(text);
+    if (!m) return '';
+    var authority = liveSign.authorityOf(text);
+    if (!authority) return '';
+    return text;
+}
+
+function createVodStreamManager(options) {
+    options = options || {};
+    var logger = options.logger || function () {};
+    var sessions = Object.create(null);
+    var gcTimer = setInterval(function () {
+        var now = Date.now();
+        for (var sid in sessions) {
+            if (Object.prototype.hasOwnProperty.call(sessions, sid) && sessions[sid].expiresAt <= now) {
+                delete sessions[sid];
+            }
+        }
+    }, 30000);
+    if (gcTimer.unref) gcTimer.unref();
+
+    function getSession(sid) {
+        var session = sessions[sid];
+        if (!session) return null;
+        if (session.expiresAt <= Date.now()) {
+            delete sessions[sid];
+            return null;
+        }
+        return session;
+    }
+
+    /** Devuelve true si la ruta es de este módulo (y responde). */
+    function handle(req, res) {
+        var url = String(req.url || '').split('?')[0];
+        if (url === '/xuper/vod/openstream' && req.method === 'POST') {
+            readOpenBody(req, res);
+            return true;
+        }
+        var route = /^\/xuper\/vod\/([0-9a-f]{24})\/s\/([A-Za-z0-9\-_]+)$/.exec(url);
+        if (route && req.method === 'GET') {
+            serveCopy(route[1], route[2], req, res);
+            return true;
+        }
+        var playlist = /^\/xuper\/vod\/([0-9a-f]{24})\/index\.m3u8$/.exec(url);
+        if (playlist && req.method === 'GET') {
+            servePlaylist(playlist[1], res);
+            return true;
+        }
+        return false;
+    }
+
+    // ---- POST /xuper/vod/openstream -------------------------------------------------
+
+    function readOpenBody(req, res) {
+        var chunks = [];
+        var total = 0;
+        var aborted = false;
+        req.on('data', function (chunk) {
+            if (aborted) return;
+            total += chunk.length;
+            if (total > OPEN_BODY_LIMIT) {
+                aborted = true;
+                res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('cuerpo de copias demasiado grande');
+                req.resume();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', function () {
+            if (aborted) return;
+            openStream(Buffer.concat(chunks).toString('utf8'), res);
+        });
+        req.on('error', function () {
+            if (!aborted) {
+                aborted = true;
+                res.writeHead(400);
+                res.end('lectura interrumpida');
+            }
+        });
+    }
+
+    function respondError(res, status, message) {
+        res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(message);
+    }
+
+    function openStream(raw, res) {
+        var body;
+        try {
+            body = JSON.parse(raw || '{}');
+        } catch (e) {
+            respondError(res, 400, 'cuerpo no es JSON');
+            return;
+        }
+        var list = Array.isArray(body.copies) ? body.copies : [];
+        var valid = [];
+        for (var i = 0; i < list.length && valid.length < COPIES_LIMIT; i++) {
+            var entry = list[i] || {};
+            var url = absoluteHttpUrl(entry.url);
+            var auth = String(entry.auth || '').trim();
+            var license = String(entry.license || '').trim();
+            if (!url || !auth || !license) continue;
+            var authority = liveSign.normalizeAuthority(liveSign.authorityOf(url));
+            if (!authority) continue;
+            var copy = { url: url, auth: auth, license: license, ext: String(entry.ext || '') === 'ts' ? 'ts' : 'mp4' };
+            var dup = false;
+            for (var j = 0; j < valid.length; j++) {
+                if (valid[j].url === url) { dup = true; break; }
+            }
+            if (dup) continue;
+            valid.push(copy);
+        }
+        if (valid.length === 0) {
+            respondError(res, 422, 'ninguna copia de vídeo con auth/licencia válidas');
+            return;
+        }
+        // El portal masnew declara TODAS las pistas como ts/h265: un
+        // <video> web no decodifica un TS crudo, pero el borde del CDN
+        // suele tener la MISMA pieza bajo `_media.mp4` (el path es un
+        // convenio, no la descripción del archivo: verificado E2E — el
+        // mp4 del borde entrega la misma corriente TS). Antes de dar el
+        // veredicto de ts-solo, se SONDEA la variante con los 8 primeros
+        // bytes y las cabeceras de la copia; la variante cuenta SOLO con
+        // el mago real `ftyp`. En Tizen (AVPlay decodifica TS/H.265) el
+        // front marca `acceptTs` y la copia ts sale como primaria sin sondeo.
+        var allTs = true;
+        for (var k = 0; k < valid.length; k++) {
+            if (valid[k].ext !== 'ts') { allTs = false; break; }
+        }
+        if (!allTs || body.acceptTs === true || body.hls === true) {
+            registerSession(body, valid, null, res);
+            return;
+        }
+        discoverTsVariant(valid, 0, null, function (variant) {
+            registerSession(body, valid, variant, res);
+        });
+    }
+
+    // Sondeo de la variante mp4 de cada copia ts, en orden, máx 4. done se
+    // llama con (variant) al hallar una, o (null) si no hay ninguna.
+    function discoverTsVariant(valid, index, found, done) {
+        if (found || index >= valid.length || index >= VARIANT_PROBE_LIMIT) {
+            done(found || null);
+            return;
+        }
+        probePayload(valid[index].url.replace(/\.ts$/i, '.mp4'), valid[index], function (status, contentType, payload) {
+            // El borde entrega la MISMA corriente bajo `_media.mp4`
+            // (verificado: primera respuesta de bytes 0x47, sync de TS, con
+            // content-type mentiroso). La variante cuenta SOLO si el mago
+            // real de MP4 (`ftyp` en bytes 4..7) está en el payload.
+            if (isRealMp4(status, contentType, payload)) {
+                var variant = {
+                    url: valid[index].url.replace(/\.ts$/i, '.mp4'),
+                    auth: valid[index].auth,
+                    license: valid[index].license,
+                    ext: 'mp4',
+                    variantOf: 'ts'
+                };
+                done(variant);
+                return;
+            }
+            discoverTsVariant(valid, index + 1, null, done);
+        });
+    }
+
+    // GET con `Range: bytes=0-7` a la variante con las cabeceras de su copia:
+    // Content-Auth/License + UA/App del CDN. 8 bytes: los cuatro del
+    // contenedor y el mago `ftyp`, sin descargar el media entero.
+    function probePayload(url, copy, done) {
+        var once = false;
+        var finish = function (status, contentType, payload) {
+            if (once) return;
+            once = true;
+            done(status, contentType, payload);
+        };
+        var parsed;
+        try {
+            parsed = new URL(url);
+        } catch (e) {
+            finish(0, '', null);
+            return;
+        }
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var headers = {
+            'Content-Auth': copy.auth,
+            'Content-License': copy.license,
+            Range: VARIANT_PROBE_RANGE
+        };
+        for (var key in VOD_HEADERS) {
+            if (Object.prototype.hasOwnProperty.call(VOD_HEADERS, key)) headers[key] = VOD_HEADERS[key];
+        }
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: VARIANT_PROBE_TIMEOUT_MS
+        }, function (upstream) {
+            var status = Number(upstream.statusCode) || 0;
+            var contentType = String(upstream.headers['content-type'] || '');
+            var payload = null;
+            upstream.on('data', function (chunk) {
+                if (payload) return;
+                payload = chunk.slice(0, 8);
+                upstream.removeAllListeners('data');
+                try { request.destroy(); } catch (_e) { /* socket ya cerrado */ }
+                finish(status, contentType, payload);
+            });
+            upstream.on('end', function () {
+                finish(status, contentType, payload);
+            });
+            upstream.on('error', function () {
+                finish(0, '', null);
+            });
+        });
+        request.on('timeout', function () {
+            request.destroy(new Error('variante: tiempo agotado'));
+        });
+        request.on('error', function () {
+            finish(0, '', null);
+        });
+        request.end();
+    }
+
+    // El mago real de MP4: bytes 4..7 = `ftyp` (los 0..3 son el tamaño de
+    // caja, ignorados: CacheFly manda su content-type «video/mp4» aunque el
+    // payload sea TS, así que el content-type no basta).
+    function isRealMp4(status, contentType, payload) {
+        if (status !== 200 && status !== 206) return false;
+        if (!payload || payload.length < 8) return false;
+        return payload.toString('latin1', 4, 8) === 'ftyp';
+    }
+
+    // Registra la sesión y responde la ruta de LA PRIMERA copia (una
+    // variante hallada va delante de las ts; copias mp4 nativas van primero).
+    // Con `acceptTs` (Tizen/AVPlay, que SÍ decodifica TS/H.265) la copia ts
+    // sale como primaria sin veredicto; en el resto de plataformas el
+    // ts-solo queda en 422 honesto.
+    function registerSession(body, valid, variant, res) {
+        var acceptTs = body.acceptTs === true;
+        var copies = [];
+        var allowedHosts = Object.create(null);
+        var candidates = variant ? [variant].concat(valid) : valid;
+        for (var i = 0; i < candidates.length && copies.length < COPIES_LIMIT; i++) {
+            var copy = candidates[i];
+            var authority = liveSign.normalizeAuthority(liveSign.authorityOf(copy.url));
+            if (!authority) continue;
+            allowedHosts[authority] = true;
+            copies.push(copy);
+        }
+        if (copies.length === 0) {
+            respondError(res, 422, 'ninguna copia de vídeo con auth/licencia válidas');
+            return;
+        }
+        var wantsHls = body.hls === true;
+        if (copies[0].ext === 'ts' && !acceptTs && !wantsHls) {
+            // Variante probada y sin mp4 real en ninguna copia: el veredicto
+            // honesto (el <video> web no puede decodificar TS/H.265). Un front
+            // con `hls`/`acceptTs` declara capacidad de TS y no llega aquí.
+            respondError(res, 422,
+                'El portal solo ofrece este título en TS/H.265, que el reproductor web no decodifica.');
+            return;
+        }
+        var sid = crypto.randomBytes(12).toString('hex');
+        var ttl = clampNumber(body.ttlSeconds, 30, 14400, 600);
+        sessions[sid] = {
+            copies: copies,
+            allowedHosts: allowedHosts,
+            expiresAt: Date.now() + ttl * 1000,
+            // Duración real del título si el front la conoce (mapeo del seek
+            // en la playlist); 0 ⇒ estimación por bitrate al generarla.
+            durationSeconds: clampNumber(body.durationSeconds, 30, 43200, 0) || 0,
+            playlist: null
+        };
+        var streamPath = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(copies[0].url);
+        var kind = 'direct';
+        if (wantsHls && copies[0].ext === 'ts') {
+            // El front declara demux HLS de TS + decode HEVC (hls.js): el TS
+            // sale como playlist por rangos, no como flujo crudo.
+            streamPath = '/xuper/vod/' + sid + '/index.m3u8';
+            kind = 'hls';
+        }
+        logger('[vod-stream] apertura copias=' + copies.length +
+            (copies[0].variantOf === 'ts' ? ' variante=mp4' :
+                (copies[0].ext === 'ts' && acceptTs ? ' ts-aceptada' : '')) +
+            (kind === 'hls' ? ' hls' : '') + ' ttl=' + ttl + 's');
+        // Identificación de la copia efectivamente servida para el menú de
+        // pistas del player: SOLO el contentId del fragmento del media (ese id
+        // ya es público en el bean del catálogo). La query de auth/firma del
+        // CDN no se expone nunca.
+        var servedMedia = /\/vod\/([A-Za-z0-9]+)_media/i.exec(String(copies[0].url || ''));
+        res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store'
+        });
+        res.end(JSON.stringify({
+            ok: true,
+            url: streamPath,
+            kind: kind,
+            seconds: ttl,
+            source: servedMedia ? servedMedia[1] : ''
+        }));
+    }
+
+    // ---- GET /s/{b64} ---------------------------------------------------------------
+
+    function serveCopy(sid, encodedUrl, req, res) {
+        var session = getSession(sid);
+        if (!session) {
+            respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
+            return;
+        }
+        var url = base64UrlDecode(encodedUrl);
+        var copy = null;
+        for (var i = 0; i < session.copies.length; i++) {
+            if (session.copies[i].url === url) { copy = session.copies[i]; break; }
+        }
+        if (!copy) {
+            respondError(res, 403, 'copia fuera de la sesión de reproducción');
+            return;
+        }
+        fetchUpstream(sid, req, res, copy.url, 0);
+    }
+
+    // ---- GET /index.m3u8 ------------------------------------------------------------
+
+    function servePlaylist(sid, res) {
+        var session = getSession(sid);
+        if (!session) {
+            respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
+            return;
+        }
+        var primary = session.copies[0];
+        if (!primary || primary.ext !== 'ts') {
+            respondError(res, 422, 'la sesión no es de copias TS; reproduce la ruta directa');
+            return;
+        }
+        if (session.playlist) {
+            respondPlaylist(res, session.playlist);
+            return;
+        }
+        probeCopySize(sid, primary, 0, function (error, size) {
+            var current = getSession(sid);
+            if (!current) {
+                respondError(res, 404, 'sesión finalizada durante la preparación de la playlist');
+                return;
+            }
+            if (error || !(size > 0)) {
+                respondError(res, 502, 'no se pudo medir la copia en el CDN: ' +
+                    (error && error.message ? error.message : 'sin tamaño declarado'));
+                return;
+            }
+            var text = buildHlsPlaylist(sid, current, size);
+            current.playlist = text;
+            logger('[vod-stream] playlist hls bytes=' + size + ' dur=' + current.durationSeconds + 's');
+            respondPlaylist(res, text);
+        });
+    }
+
+    // Medición UNA vez del tamaño total: GET con `Range: bytes=0-1` y las
+    // cabeceras de la copia; el total viaja en el `Content-Range` del 206 o,
+    // si el CDN ignora el Range, en el Content-Length del 200. Sigue los
+    // mismos redirects aprobados que el passthrough (borde CacheFly).
+    function probeCopySize(sid, copy, depth, done) {
+        var settled = false;
+        function finish(error, size) {
+            if (settled) return;
+            settled = true;
+            try { request.destroy(); } catch (_e) { /* socket ya cerrado */ }
+            done(error, size);
+        }
+        if (depth > MAX_REDIRECTS) {
+            done(new Error('demasiados redirect'));
+            return;
+        }
+        var parsed;
+        try {
+            parsed = new URL(copy.url);
+        } catch (e) {
+            done(new Error('URL de copia no válida'));
+            return;
+        }
+        var headers = copyHeaders(copy);
+        headers.Range = 'bytes=0-1';
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: UPSTREAM_TIMEOUT_MS
+        }, function (upstream) {
+            var status = Number(upstream.statusCode) || 0;
+            var location = upstream.headers.location;
+            if (String(status).charAt(0) === '3' && location) {
+                upstream.resume();
+                var absolute;
+                try { absolute = new URL(location, copy.url).toString(); } catch (e) { absolute = ''; }
+                var nextHost = liveSign.normalizeAuthority(liveSign.authorityOf(absolute));
+                var session = getSession(sid);
+                if (!absolute || !nextHost || !session ||
+                    (session.allowedHosts[nextHost] !== true && !sessionFindCopy(session, absolute))) {
+                    finish(new Error('redirect fuera de la sesión'));
+                    return;
+                }
+                session.allowedHosts[nextHost] = true;
+                probeCopySize(sid, { url: absolute, auth: copy.auth, license: copy.license, ext: copy.ext }, depth + 1, done);
+                return;
+            }
+            var size = 0;
+            var total = /\/(\d+)\s*$/.exec(String(upstream.headers['content-range'] || ''));
+            if (status === 206 && total) size = Number(total[1]);
+            else if (status === 200 && upstream.headers['content-length']) size = Number(upstream.headers['content-length']);
+            if (size > 0) finish(null, size);
+            else finish(new Error('el CDN no declara tamaño (status ' + status + ')'));
+        });
+        request.on('timeout', function () {
+            finish(new Error('tiempo agotado midiendo la copia'));
+        });
+        request.on('error', function (error) {
+            finish(error);
+        });
+        request.end();
+    }
+
+    // Playlist VOD de UNA copia troceada en rangos virtuales: cada EXTINF
+    // apunta a la MISMA ruta de sesión con `#EXT-X-BYTERANGE`; hls.js pide
+    // cada trozo por Range y el passthrough existente lo reenvía tal cual.
+    function buildHlsPlaylist(sid, session, size) {
+        var primary = session.copies[0];
+        var chunkBytes = Math.max(HLS_CHUNK_MIN_BYTES, Math.ceil(size / HLS_CHUNK_TARGET));
+        var count = Math.max(1, Math.ceil(size / chunkBytes));
+        var duration = session.durationSeconds > 0
+            ? session.durationSeconds
+            : Math.max(30, Math.round(size * 8 / TS_ESTIMATED_BITRATE_BPS));
+        var perChunk = duration / count;
+        var target = Math.max(1, Math.ceil(perChunk));
+        var segment = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(primary.url);
+        var lines = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:4',
+            '#EXT-X-TARGETDURATION:' + target,
+            '#EXT-X-MEDIA-SEQUENCE:0',
+            '#EXT-X-PLAYLIST-TYPE:VOD'
+        ];
+        for (var i = 0; i < count; i++) {
+            var offset = i * chunkBytes;
+            var length = Math.min(chunkBytes, size - offset);
+            lines.push('#EXTINF:' + perChunk.toFixed(3) + ',');
+            lines.push('#EXT-X-BYTERANGE:' + length + '@' + offset);
+            lines.push(segment);
+        }
+        lines.push('#EXT-X-ENDLIST');
+        return lines.join('\n') + '\n';
+    }
+
+    function respondPlaylist(res, text) {
+        res.writeHead(200, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Cache-Control': 'no-store'
+        });
+        res.end(text);
+    }
+
+    function copyHeaders(copy) {
+        var headers = {
+            'Content-Auth': copy.auth,
+            'Content-License': copy.license
+        };
+        for (var key in VOD_HEADERS) {
+            if (Object.prototype.hasOwnProperty.call(VOD_HEADERS, key)) headers[key] = VOD_HEADERS[key];
+        }
+        return headers;
+    }
+
+    // req viaja por si el <video> pide Range (seek/arranque de progressive):
+    // el `range` del reproductor se reenvía TAL CUAL al CDN y el 206 +
+    // Content-Range del CDN pasan al reproductor sin tocar nada.
+    function fetchUpstream(sid, clientReq, res, targetUrl, depth) {
+        var session = getSession(sid);
+        if (!session) {
+            respondError(res, 404, 'sesión finalizada durante la transferencia');
+            return;
+        }
+        var parsed;
+        try {
+            parsed = new URL(targetUrl);
+        } catch (e) {
+            respondError(res, 500, 'URL de copia no válida');
+            return;
+        }
+        var headers = copyHeaders(sessionFindCopy(session, targetUrl) || session.copies[0]);
+        var range = clientReq && (clientReq.headers || {})['range'];
+        if (range) headers.Range = String(range).trim();
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: UPSTREAM_TIMEOUT_MS
+        }, function (upstream) {
+            var location = upstream.headers.location;
+            if (String(upstream.statusCode).charAt(0) === '3' && location && depth < MAX_REDIRECTS) {
+                upstream.resume();
+                var absolute;
+                try { absolute = new URL(location, targetUrl).toString(); } catch (e) { absolute = ''; }
+                var nextHost = liveSign.normalizeAuthority(liveSign.authorityOf(absolute));
+                if (absolute && nextHost && (session.allowedHosts[nextHost] === true || sessionFindCopy(session, absolute))) {
+                    // El CDN mueve el par a su borde (CacheFly): host nuevo de la
+                    // MISMA señal, aprobado para esta sesión y con sus cabeceras.
+                    session.allowedHosts[nextHost] = true;
+                    fetchUpstream(sid, clientReq, res, absolute, depth + 1);
+                    return;
+                }
+                respondError(res, 502, 'redirección del CDN fuera de la sesión');
+                return;
+            }
+            var responseHeaders = {
+                'Content-Type': upstream.headers['content-type'] || 'video/mp4',
+                'Cache-Control': 'no-store',
+                // El reproductor re-pide con Range si el 200 declara soporte.
+                'Accept-Ranges': upstream.headers['accept-ranges'] || 'bytes'
+            };
+            // El 206/416 SIN Content-Range rompe al <video>: los campos de
+            // trozo viajan junto al estado del CDN, y los tamaños también.
+            if (upstream.headers['content-range']) responseHeaders['content-range'] = upstream.headers['content-range'];
+            if (upstream.headers['content-length']) responseHeaders['content-length'] = upstream.headers['content-length'];
+            res.writeHead(upstream.statusCode, responseHeaders);
+            upstream.on('error', function () { try { res.end(); } catch (_e) {} });
+            upstream.pipe(res);
+        });
+        request.on('timeout', function () {
+            request.destroy(new Error('copiado: tiempo agotado'));
+        });
+        request.on('error', function (error) {
+            if (res.headersSent) {
+                try { res.end(); } catch (_e2) {}
+                return;
+            }
+            respondError(res, 502, 'el servidor del vídeo no respondió: ' +
+                (error && error.message && error.message.indexOf('timeout') >= 0 ? 'tiempo agotado' : 'error de red'));
+        });
+        request.end();
+    }
+
+    function sessionFindCopy(session, url) {
+        for (var i = 0; i < session.copies.length; i++) {
+            if (session.copies[i].url === url) return session.copies[i];
+        }
+        return null;
+    }
+
+    function tally() {
+        var count = 0;
+        for (var key in sessions) {
+            if (Object.prototype.hasOwnProperty.call(sessions, key)) count++;
+        }
+        return count;
+    }
+
+    return { handle: handle, sessionCount: tally };
+}
+
+module.exports = { createVodStreamManager: createVodStreamManager };
