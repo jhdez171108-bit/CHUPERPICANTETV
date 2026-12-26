@@ -25,3 +25,7 @@ En Settings → Pages → Build and deployment, seleccionar **GitHub Actions**. 
 El ZIP incluye módulos de proxy Node.js para resolver portal, renovar sesiones/licencias y firmar/reescribir streams HLS. Esos módulos necesitan un proceso de servidor y estado de sesión. GitHub Pages solo sirve archivos estáticos; no ejecuta ese proxy. Por seguridad, no se publican licencias ni credenciales y el generador devuelve streams vacíos hasta integrar un servicio de reproducción autorizado.
 
 **No considerar el addon listo para ver canales hasta que se conecte y pruebe el componente de reproducción.**
+
+
+## Backend Stremio actualizado
+El backend Node.js ahora acepta fuentes HTTPS autorizadas mediante `AUTHORIZED_LIVE_STREAMS_JSON`, incluye CORS y pruebas automatizadas. El ZIP Xuper no se publica ni se conecta a rutas privadas de autenticación/licencias. GitHub Pages publica el catálogo estático; para reproducir se debe desplegar `backend/` en un host Node.js y configurar fuentes autorizadas.
