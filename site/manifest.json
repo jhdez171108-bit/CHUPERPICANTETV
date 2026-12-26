@@ -1,0 +1,24 @@
+{
+  "id": "com.chuperpicantetv.live",
+  "version": "1.0.0",
+  "name": "CHUPERPICANTETV",
+  "description": "Canales de televisión en vivo. Addon Stremio solo TV.",
+  "resources": [
+    "catalog",
+    "meta",
+    "stream"
+  ],
+  "types": [
+    "tv"
+  ],
+  "idPrefixes": [
+    "chuperpicante_"
+  ],
+  "catalogs": [
+    {
+      "type": "tv",
+      "id": "chuperpicantetv_live",
+      "name": "CHUPERPICANTETV · TV en vivo"
+    }
+  ]
+}
