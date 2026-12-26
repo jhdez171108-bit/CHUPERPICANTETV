@@ -1,22 +1,27 @@
 # CHUPERPICANTETV
 
-Addon de Stremio dedicado exclusivamente a TV en vivo.
+Addon de Stremio dedicado exclusivamente a televisión en vivo.
 
-## Publicación
-Este repositorio publica una versión estática mediante GitHub Pages. Pages sirve archivos estáticos: manifiesto, catálogo y metadatos. **No ejecuta procesos Node.js persistentes, proxy HLS dinámico ni renovadores de licencia**.
+## Estructura preparada
+- Manifiesto Stremio: `site/manifest.json` (generado al publicar).
+- Catálogo y metadatos: generados desde `data/channels.json`.
+- Flujo de publicación: GitHub Actions + GitHub Pages.
+- Generador: `scripts/build-pages.mjs`.
+- No se incluyen películas ni series.
 
-## Estado actual
-- Estructura inicial del addon Stremio.
-- Solo tipo `tv`; no incluye películas ni series.
-- Catálogo de origen debe ser incorporado en `data/channels.json` después de revisar los derechos y retirar tokens, licencias, sesiones y credenciales.
-- Los streams requieren URLs directas públicas/autorizadas. Las URLs firmadas o dependientes de sesión deben resolverse en un backend autorizado; no se publican aquí.
+## Cargar el catálogo del ZIP Xuper
+El archivo `data/channels.json` debe contener únicamente metadatos públicos y saneados con esta forma:
+`[{ "code": "identificador", "name": "Nombre del canal", "logo": "https://..." }]`
 
-## Activar GitHub Pages
-En Settings → Pages → Build and deployment, seleccionar **GitHub Actions**. El workflow `.github/workflows/pages.yml` publica `site/`.
+No subir `playCode`, `license`, tokens, cookies, credenciales, sesiones ni URLs firmadas. El ZIP contiene 1,034 registros con servicio LIVE; el catálogo saneado se entrega aparte para reemplazar el archivo provisional `data/channels.json`.
 
-## Manifiesto
-Tras completar la primera publicación:
+## GitHub Pages
+En Settings → Pages → Build and deployment, seleccionar **GitHub Actions**. Cada push a `main` ejecutará `scripts/build-pages.mjs` y publicará la carpeta `site/`.
+
+## Manifiesto previsto
 `https://jhdez171108-bit.github.io/CHUPERPICANTETV/manifest.json`
 
-## Importante
-La presencia de módulos proxy en el ZIP Xuper no significa que exista un proxy público. Son módulos de servidor Node.js que dependen de sesiones, firmas y licencias. No se han copiado credenciales ni licencias del proveedor a este repositorio público.
+## Estado de reproducción
+El ZIP incluye módulos de proxy Node.js para resolver portal, renovar sesiones/licencias y firmar/reescribir streams HLS. Esos módulos necesitan un proceso de servidor y estado de sesión. GitHub Pages solo sirve archivos estáticos; no ejecuta ese proxy. Por seguridad, no se publican licencias ni credenciales y el generador devuelve streams vacíos hasta integrar un servicio de reproducción autorizado.
+
+**No considerar el addon listo para ver canales hasta que se conecte y pruebe el componente de reproducción.**
