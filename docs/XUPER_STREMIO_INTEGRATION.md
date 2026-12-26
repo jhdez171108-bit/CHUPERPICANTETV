@@ -55,7 +55,7 @@ Stremio ──HTTPS──► addon (backend/xuper-addon.mjs, :8787)
 
 ### Despliegue sin PC ni Render
 
-`.github/workflows/xuper-addon.yml` ejecuta el addon + proxy en un runner de GitHub y los publica con un túnel HTTPS: Serveo con cuenta gratuita (`SERVEO_SSH_KEY` + `SERVEO_SUBDOMAIN`, URL fija `https://<alias>.serveo.net` sin dominio ni Cloudflare), Cloudflare Tunnel con token, ngrok con dominio estático o túnel rápido de Cloudflare. GitHub Pages solo publica archivos estáticos, así que no puede reproducir por sí solo. Un job dura ~5 h 33 min; el cron `0 */5 * * *` encola el siguiente y mantiene el servicio. `ADDON_BASE_URL` es opcional: las URLs de stream se construyen con el `Host`/`X-Forwarded-Proto` de la petición.
+`.github/workflows/xuper-addon.yml` ejecuta el addon + proxy en un runner de GitHub y los publica con un túnel HTTPS: Serveo con cuenta gratuita (`SERVEO_SSH_KEY` + `SERVEO_SUBDOMAIN`, URL fija `https://<alias>.serveousercontent.com` sin dominio ni Cloudflare), Cloudflare Tunnel con token, ngrok con dominio estático o túnel rápido de Cloudflare. GitHub Pages solo publica archivos estáticos, así que no puede reproducir por sí solo. Un job dura ~5 h 33 min; el cron `0 */5 * * *` encola el siguiente y mantiene el servicio. `ADDON_BASE_URL` es opcional: las URLs de stream se construyen con el `Host`/`X-Forwarded-Proto` de la petición.
 
 ### Límites honestos
 

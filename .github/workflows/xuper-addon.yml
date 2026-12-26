@@ -11,7 +11,7 @@ name: Xuper Addon 24/7 (TV, peliculas y series)
 #   SERVEO_SSH_KEY           clave privada cuya publica esta registrada en la
 #                            cuenta gratuita de Serveo (URL fija, sin dominio)
 #   SERVEO_SUBDOMAIN         subdominio Serveo a pedir, p.ej. chuperpicantetv
-#                            (queda https://chuperpicantetv.serveo.net)
+#                            (cuenta gratuita: https://chuperpicantetv.serveousercontent.com)
 #   NGROK_AUTHTOKEN          ngrok (URL fija con NGROK_DOMAIN, plan gratuito)
 #   NGROK_DOMAIN             dominio estatico de ngrok, p.ej. mi-addon.ngrok-free.app
 #   ADDON_PUBLIC_URL         URL publica para mostrar y comprobar el manifiesto
@@ -123,7 +123,7 @@ jobs:
           if [ -n "$SERVEO_SSH_KEY" ] && [ -z "$url" ] && [ -n "$SERVEO_SUBDOMAIN" ]; then
             case "$SERVEO_SUBDOMAIN" in
               *.*) url="https://$SERVEO_SUBDOMAIN" ;;
-              *) url="https://$SERVEO_SUBDOMAIN.serveo.net" ;;
+              *) url="https://$SERVEO_SUBDOMAIN.serveousercontent.com" ;;
             esac
           fi
           echo 'URL del tunel:'
