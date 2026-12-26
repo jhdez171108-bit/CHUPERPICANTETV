@@ -577,6 +577,9 @@ async function handleRequest(req, res) {
   if (rawPath === '/health') {
     return sendJson(req, res, 200, { status: 'ok', addon: 'CHUPERPICANTETV', version: ADDON_VERSION, channelCount: channels.length, proxy: PROXY_URL });
   }
+  if (rawPath === '/debug/xuper') {
+    return sendJson(req, res, 200, await resolver.diagnose());
+  }
   if (rawPath === '/logo.svg') {
     res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400' });
     return res.end(req.method === 'HEAD' ? undefined : LOGO_SVG);

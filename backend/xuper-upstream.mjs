@@ -230,7 +230,8 @@ export function createXuperResolver(options) {
         if (!data || !data.userToken) throw new Error('xuper_session_unavailable');
         const portals = Array.isArray(data.portalCodeList) ? data.portalCodeList : [];
         const portalCode = (portals[0] && portals[0].portalCode) || 'masnew';
-        session = { userToken: String(data.userToken), userId: String(data.userId || ''), portalCode: String(portalCode) };
+        const portalCodes = portals.map(entry => entry && entry.portalCode).filter(Boolean).map(String);
+        session = { userToken: String(data.userToken), userId: String(data.userId || ''), portalCode: String(portalCode), portalCodes };
         return session;
       })();
       sessionInFlight.then(() => { sessionInFlight = null; }, () => { sessionInFlight = null; });
@@ -395,5 +396,31 @@ export function createXuperResolver(options) {
     return { items, totalSize: Number(data.totalSize) || items.length };
   }
 
-  return { getSession, portalWithSession, openLive, openVod, getTab, getShelve, getItem, search };
+  // Resumen para /debug/xuper: portal asignado a esta IP y filas de los catalogos VOD.
+  async function diagnose() {
+    const out = {};
+    try {
+      const current = await getSession(true);
+      out.portalCode = current.portalCode;
+      out.portalCodes = current.portalCodes || [];
+      out.userId = current.userId;
+    } catch (error) {
+      out.sessionError = String((error && error.message) || error);
+    }
+    for (const suffix of ['movies', 'series']) {
+      try {
+        const rows = await getTab(suffix);
+        out[suffix] = {
+          rows: rows.length,
+          names: rows.slice(0, 6).map(row => (row && (row.name || row.columnName || row.title || row.contentName)) || null),
+          keys: rows[0] ? Object.keys(rows[0]) : []
+        };
+      } catch (error) {
+        out[suffix + 'Error'] = String((error && error.message) || error);
+      }
+    }
+    return out;
+  }
+
+  return { getSession, portalWithSession, openLive, openVod, getTab, getShelve, getItem, search, diagnose };
 }
