@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { createLiveStreamManager } = require('../xuper-proxy/live-stream.js');
+
+const TOKEN = '0123456789abcdef0123456789abcdef';
+const SEGMENT = Buffer.alloc(1000, 0x47);
+
+function authBaseFor(port) {
+  return 'http://127.0.0.1:' + port + '/auth?token=' + TOKEN;
+}
+
+// CDN simulado: /live/<code>.m3u8 devuelve un manifiesto estilo Xuper (con
+// tags propietarios y TARGETDURATION corto a proposito) y /seg/* el segmento.
+function startCdn(options) {
+  const hits = { playlist: 0, segment: 0 };
+  const state = { status: options.status || 200, sequence: options.sequence === undefined ? 100 : options.sequence };
+  return new Promise(resolve => {
+    const server = http.createServer((req, res) => {
+      const path = String(req.url || '').split('?')[0];
+      if (path.indexOf('/seg/') === 0) {
+        hits.segment++;
+        res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': String(SEGMENT.length) });
+        res.end(SEGMENT);
+        return;
+      }
+      const match = /^\/live\/([^/]+)\.m3u8$/.exec(path);
+      if (!match) { res.writeHead(404); res.end(); return; }
+      hits.playlist++;
+      if (state.status !== 200) {
+        res.writeHead(state.status);
+        res.end('nope');
+        return;
+      }
+      const port = server.address().port;
+      const target = options.targetDuration || 5;
+      const durations = options.durations || [6.006, 4.004];
+      const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-ALLOW-CACHE:YES', '#EXT-X-MEDIA-SEQUENCE:' + state.sequence,
+        '#EXT-X-TARGETDURATION:' + target];
+      for (let i = 0; i < durations.length; i++) {
+        lines.push('#EXT-SEGMENT:0-10,11-20/rd=' + (1000 + i));
+        lines.push('#EXTINF:' + durations[i].toFixed(3) + ', no desc');
+        lines.push('http://127.0.0.1:' + port + '/seg/' + i + '.ts?rd=' + (1000 + i));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end(lines.join('\n') + '\n');
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server, hits, state, port: server.address().port }));
+  });
+}
+
+function startProxy(manager) {
+  return new Promise(resolve => {
+    const server = http.createServer((req, res) => {
+      if (!manager.handle(req, res)) { res.writeHead(404); res.end('fuera del proxy'); }
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+const baseOf = server => 'http://127.0.0.1:' + server.address().port;
+
+async function openLive(proxyBase, cdns, playCode) {
+  const res = await fetch(proxyBase + '/xuper/live/openstream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channelCode: 'test', playCode: playCode || 'GOOD', license: 'lic', ttlSeconds: 600, cdns })
+  });
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+function cdnEntry(port) {
+  return { host: '127.0.0.1:' + port, scheme: 'http', authBase: authBaseFor(port) };
+}
+
+test('live-stream: playlist normalizado (sin tags propietarios, TARGETDURATION correcto)', async () => {
+  const good = await startCdn({});
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(good.port)]);
+    assert.match(opened.url, /^\/xuper\/live\/[0-9a-f]{24}\/playlist\.m3u8$/);
+
+    const res = await fetch(proxyBase + opened.url);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /mpegurl/);
+    const playlist = await res.text();
+    assert.match(playlist, /^#EXTM3U\n/);
+    assert.match(playlist, /#EXT-X-TARGETDURATION:6\n/);
+    assert.doesNotMatch(playlist, /#EXT-SEGMENT/);
+    assert.doesNotMatch(playlist, /ALLOW-CACHE/);
+    assert.match(playlist, /#EXTINF:6\.006, no desc\n/);
+    const segmentLines = playlist.split('\n').filter(line => line.indexOf('/xuper/live/') === 0);
+    assert.equal(segmentLines.length, 2);
+
+    const seg = await fetch(proxyBase + segmentLines[0]);
+    assert.equal(seg.status, 200);
+    assert.equal(seg.headers.get('content-type'), 'video/mp2t');
+    assert.equal(Number(seg.headers.get('content-length')), SEGMENT.length);
+    const body = Buffer.from(await seg.arrayBuffer());
+    assert.ok(body.equals(SEGMENT));
+  } finally {
+    proxy.close();
+    for (const c of [good]) c.server.close();
+  }
+});
+
+test('live-stream: TARGETDURATION del CDN mayor que los EXTINF se respeta', async () => {
+  const good = await startCdn({ targetDuration: 9, durations: [2.002, 2.002] });
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(good.port)]);
+    const playlist = await (await fetch(proxyBase + opened.url)).text();
+    assert.match(playlist, /#EXT-X-TARGETDURATION:9\n/);
+  } finally {
+    proxy.close();
+    good.server.close();
+  }
+});
+
+test('live-stream: el CDN que responde 404 se prueba una sola vez por sesion', async () => {
+  const dead = await startCdn({ status: 404 });
+  const good = await startCdn({});
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    // El CDN muerto va primero, como en el portal real.
+    const opened = await openLive(proxyBase, [cdnEntry(dead.port), cdnEntry(good.port)]);
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(proxyBase + opened.url);
+      assert.equal(res.status, 200);
+      await res.text();
+    }
+    assert.equal(dead.hits.playlist, 1);
+    assert.equal(good.hits.playlist, 4);
+  } finally {
+    proxy.close();
+    dead.server.close();
+    good.server.close();
+  }
+});
+
+test('live-stream: si el CDN preferido empieza a fallar se vuelve a probar el otro', async () => {
+  const first = await startCdn({});
+  const second = await startCdn({});
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(first.port), cdnEntry(second.port)]);
+    assert.equal((await fetch(proxyBase + opened.url)).status, 200);
+    assert.equal(first.hits.playlist, 1);
+    assert.equal(second.hits.playlist, 0);
+    // El primero deja de servir: el proxy debe caer al segundo.
+    first.server.close();
+    const again = await fetch(proxyBase + opened.url);
+    assert.equal(again.status, 200);
+    await again.text();
+    assert.equal(second.hits.playlist, 1);
+    // Y quedarse con el segundo en los siguientes refrescos.
+    assert.equal((await fetch(proxyBase + opened.url)).status, 200);
+    assert.equal(second.hits.playlist, 2);
+  } finally {
+    proxy.close();
+    first.server.close();
+    second.server.close();
+  }
+});
+function sequenceOf(playlist) {
+  const m = /#EXT-X-MEDIA-SEQUENCE:(\d+)/.exec(playlist);
+  return m ? Number(m[1]) : null;
+}
+
+test('live-stream: la secuencia no retrocede al cambiar de CDN con numeracion distinta', async () => {
+  const high = await startCdn({ sequence: 500 });
+  const low = await startCdn({ sequence: 100 });
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(high.port), cdnEntry(low.port)]);
+    const first = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(first), 500);
+    // El CDN activo deja de servir: el proxy cae al otro, que numera en 100.
+    high.state.status = 404;
+    const second = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(second), 501);
+    // Y sigue creciendo con el CDN nuevo (100 -> 101 se vuelve 502).
+    low.state.sequence = 101;
+    const third = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(third), 502);
+  } finally {
+    proxy.close();
+    high.server.close();
+    low.server.close();
+  }
+});
+
+test('live-stream: un retroceso pequeno de la misma senal se queda en el ultimo numero', async () => {
+  const cdn = await startCdn({ sequence: 14028 });
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(cdn.port)]);
+    assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14028);
+    cdn.state.sequence = 14027;
+    assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14028);
+    cdn.state.sequence = 14029;
+    assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14029);
+  } finally {
+    proxy.close();
+    cdn.server.close();
+  }
+});

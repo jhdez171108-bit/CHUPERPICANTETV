@@ -11,7 +11,7 @@ Addon Stremio de **TV en vivo, películas y series** con reproducción real a tr
 
 Cadena de reproducción resuelta por el addon:
 
-1. **TV**: `v4/startPlayLive` → señal `{playCode, license}` → `v14/getSlbInfo` → CDN live → `POST /xuper/live/openstream` → URL `.../xuper/live/<sid>/playlist.m3u8` firmada por petición.
+1. **TV**: `v4/startPlayLive` → señal `{playCode, license}` → `v14/getSlbInfo` → CDN live → `POST /xuper/live/openstream` → URL estable del canal `.../xuper/live/ch/<code>/playlist.m3u8` (el addon la resuelve a la sesión vigente y reabre si el firmador la perdió; los segmentos van por `.../xuper/live/<sid>/s/<url>` firmados por petición).
 2. **Películas / series**: `v10/startPlayVOD` → pistas → `v14/getSlbInfo` (CDN VOD) → copias `{base}/vod/{contentId}_media.{ext}` → `POST /xuper/vod/openstream` (copia directa o HLS por rangos).
 3. Los tokens del CDN están atados a la IP del proceso, por eso el addon devuelve URLs de su propio `/xuper/...` y retransmite las peticiones al firmador local (misma IP).
 
@@ -83,7 +83,7 @@ Xuper decide el perfil según la IP que lo consulta: desde Latinoamérica (Perú
 - `GET /catalog/series/chuperpicantetv_series.json` (+ `genre=`, `search=`, `skip=`)
 - `GET /meta/{tv|movie|series}/<id>.json`
 - `GET /stream/{tv|movie|series}/<id>.json`
-- `GET /xuper/image?url=<póster>&w=&h=` (portadas), `GET /xuper/live/<sid>/playlist.m3u8`, `GET /xuper/vod/<sid>/index.m3u8` (HLS clásico: segmentos `seg/<n>.ts`), `GET /xuper/vod/<sid>/range.m3u8` (HLS por rangos, `#EXT-X-BYTERANGE`), `GET /xuper/vod/<sid>/seg/<n>.ts`, `GET /xuper/vod/<sid>/s/<copia>`
+- `GET /xuper/image?url=<póster>&w=&h=` (portadas), `GET /xuper/live/ch/<code>/playlist.m3u8` (URL estable del canal en vivo), `GET /xuper/live/<sid>/playlist.m3u8`, `GET /xuper/vod/<sid>/index.m3u8` (HLS clásico: segmentos `seg/<n>.ts`), `GET /xuper/vod/<sid>/range.m3u8` (HLS por rangos, `#EXT-X-BYTERANGE`), `GET /xuper/vod/<sid>/seg/<n>.ts`, `GET /xuper/vod/<sid>/s/<copia>`
 - `GET /health`
 
 Identificadores: `chuperpicante_<code>` (canales), `chupervod_m_<contentId>` (películas), `chupervod_s_<contentId>` y `chupervod_s_<contentId>:<temporada>:<episodio>` (series).

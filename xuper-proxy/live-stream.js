@@ -28,7 +28,8 @@ var liveSign = require('./live-sign');
 
 var SIGN_HEADERS_LIMIT = 4;      // CDNs máximo guardadas por sesión
 var OPEN_BODY_LIMIT = 16 * 1024; // 16 KiB: el contexto cabe de sobra
-var UPSTREAM_TIMEOUT_MS = 12000; // playlist y segmento
+var UPSTREAM_TIMEOUT_MS = 12000; // segmento
+var PLAYLIST_TIMEOUT_MS = 6000;  // playlist: si el CDN no contesta, se pasa al siguiente
 var MAX_REDIRECTS = 2;
 
 function clampNumber(value, min, max, fallback) {
@@ -185,6 +186,9 @@ function createLiveStreamManager(options) {
             license: license,
             cdns: cdns,
             allowedHosts: allowedHosts,
+            preferredCdn: -1,
+            seqOffsets: Object.create(null),
+            lastSequence: -1,
             expiresAt: Date.now() + ttl * 1000
         });
         logger('[live-stream] apertura canal=' + (channelCode ? 'presente' : 'sin') +
@@ -232,7 +236,13 @@ function createLiveStreamManager(options) {
             res.end('sesión de reproducción finalizada; vuelve a abrir el canal');
             return;
         }
-        var cdns = session.cdns.slice(0);
+        // El CDN que ya sirvio esta sesion va primero: los demas del portal
+        // pueden responder 404 en cada refresco y solo suman demora.
+        var order = [];
+        for (var oi = 0; oi < session.cdns.length; oi++) order.push({ cdn: session.cdns[oi], ordinal: oi + 1 });
+        if (session.preferredCdn > 0 && session.preferredCdn < order.length) {
+            order.unshift(order.splice(session.preferredCdn, 1)[0]);
+        }
         var index = 0;
         var lastStatus = 0;
 
@@ -246,12 +256,14 @@ function createLiveStreamManager(options) {
 
         function attempt() {
             if (res.headersSent) return;
-            if (index >= cdns.length) {
+            if (index >= order.length) {
+                session.preferredCdn = -1;
                 finishError(404);
                 return;
             }
-            var ordinal = index + 1;
-            var cdn = cdns[index++];
+            var entry = order[index++];
+            var ordinal = entry.ordinal;
+            var cdn = entry.cdn;
             var targetUrl = playlistUpstreamUrl(cdn, session.playCode);
             var headers = liveSign.signedHeaders({
                 url: targetUrl,
@@ -273,7 +285,7 @@ function createLiveStreamManager(options) {
             var request = transport.request(parsed, {
                 method: 'GET',
                 headers: headers,
-                timeout: UPSTREAM_TIMEOUT_MS
+                timeout: PLAYLIST_TIMEOUT_MS
             }, function (upstream) {
                 if (String(upstream.statusCode).charAt(0) !== '2') {
                     lastStatus = Number(upstream.statusCode) || lastStatus;
@@ -301,11 +313,22 @@ function createLiveStreamManager(options) {
                         attempt();
                         return;
                     }
+                    var slot = session.cdns.indexOf(cdn);
+                    if (slot >= 0) session.preferredCdn = slot;
+                    var rawSeq = parseMediaSequence(playlist);
+                    if (rawSeq !== null && slot >= 0) {
+                        var virtualSeq = continuousSequence(session, slot, rawSeq);
+                        if (virtualSeq !== rawSeq) {
+                            playlist = playlist.replace(/(#EXT-X-MEDIA-SEQUENCE:\s*)\d+/i, '$1' + virtualSeq);
+                        }
+                    }
+                    var body = rewritePlaylist(sid, session, targetUrl, playlist);
                     res.writeHead(200, {
                         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+                        'Content-Length': String(Buffer.byteLength(body, 'utf8')),
                         'Cache-Control': 'no-store'
                     });
-                    res.end(rewritePlaylist(sid, session, targetUrl, playlist));
+                    res.end(body);
                 });
             });
             request.on('timeout', function () {
@@ -320,6 +343,36 @@ function createLiveStreamManager(options) {
         }
 
         attempt();
+    }
+
+    function parseMediaSequence(text) {
+        var m = /#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/i.exec(String(text || ''));
+        return m ? Number(m[1]) : null;
+    }
+
+    /**
+     * La secuencia de medios solo puede crecer (RFC 8216). Cada CDN del portal
+     * numera a su manera y el mismo CDN a veces retrocede un numero; al pasar
+     * de un CDN a otro se desfasa para que el reproductor (Roku) nunca reciba
+     * una secuencia menor que la anterior.
+     */
+    function continuousSequence(session, slot, upstreamSeq) {
+        if (!Object.prototype.hasOwnProperty.call(session.seqOffsets, slot)) {
+            session.seqOffsets[slot] = session.lastSequence >= 0
+                ? Math.max(0, session.lastSequence + 1 - upstreamSeq)
+                : 0;
+        }
+        var mapped = upstreamSeq + session.seqOffsets[slot];
+        if (session.lastSequence >= 0 && mapped < session.lastSequence) {
+            if (mapped >= session.lastSequence - 3) {
+                mapped = session.lastSequence;
+            } else {
+                session.seqOffsets[slot] += session.lastSequence + 1 - mapped;
+                mapped = upstreamSeq + session.seqOffsets[slot];
+            }
+        }
+        session.lastSequence = mapped;
+        return mapped;
     }
 
     /**
@@ -370,7 +423,47 @@ function createLiveStreamManager(options) {
                 out.push(proxied);
             }
         }
-        return out.join('\n');
+        return normalizePlaylist(out).join('\n');
+    }
+
+    /**
+     * Deja el playlist con lo que exige la especificacion HLS y sin lo
+     * propietario de la APK: fuera #EXT-SEGMENT (rangos del reproductor
+     * chino) y #EXT-X-ALLOW-CACHE (legado), y #EXT-X-TARGETDURATION nunca
+     * menor que el #EXTINF mas largo (la senal a veces manda 6.006 con
+     * objetivo 5 y los reproductores estrictos, como Roku, cortan).
+     */
+    function normalizePlaylist(lines) {
+        var out = [];
+        var maxDuration = 0;
+        var targetIndex = -1;
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            var trimmed = line.replace(/\r$/, '');
+            if (/^#EXT-SEGMENT:/i.test(trimmed)) continue;
+            if (/^#EXT-X-ALLOW-CACHE:/i.test(trimmed)) continue;
+            if (/^#EXT-X-TARGETDURATION:/i.test(trimmed)) {
+                targetIndex = out.length;
+                out.push(trimmed);
+                continue;
+            }
+            var ext = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(trimmed);
+            if (ext) {
+                var duration = parseFloat(ext[1]);
+                if (isFinite(duration) && duration > maxDuration) maxDuration = duration;
+            }
+            out.push(trimmed);
+        }
+        if (maxDuration > 0) {
+            var wanted = Math.max(1, Math.round(maxDuration));
+            if (targetIndex >= 0) {
+                var current = Number((/^#EXT-X-TARGETDURATION:\s*([0-9]+)/i.exec(out[targetIndex]) || [])[1] || 0);
+                if (wanted > current) out[targetIndex] = '#EXT-X-TARGETDURATION:' + wanted;
+            } else {
+                out.splice(1, 0, '#EXT-X-TARGETDURATION:' + wanted);
+            }
+        }
+        return out;
     }
 
     function absoluteUrl(value, base) {
@@ -444,10 +537,12 @@ function createLiveStreamManager(options) {
                 res.end('redirección del CDN fuera de la sesión');
                 return;
             }
-            res.writeHead(upstream.statusCode, {
+            var segmentHeaders = {
                 'Content-Type': upstream.headers['content-type'] || 'video/mp2t',
                 'Cache-Control': 'no-store'
-            });
+            };
+            if (upstream.headers['content-length']) segmentHeaders['Content-Length'] = upstream.headers['content-length'];
+            res.writeHead(upstream.statusCode, segmentHeaders);
             upstream.on('error', function () { try { res.end(); } catch (_e) {} });
             upstream.pipe(res);
         });

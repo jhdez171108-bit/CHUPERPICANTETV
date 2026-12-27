@@ -32,7 +32,8 @@ Stremio ──HTTPS──► addon (backend/xuper-addon.mjs, :8787)
 3. Se elige una señal `{playCode, license}` (primera completa; si no, primera licencia con el primer `playCode`).
 4. `POST /api/portalCore/v14/getSlbInfo {liveCodeList:[channelCode]}` → CDN `tag:"live"` con URL `sign_type=cfl` → `cdns: [{host, scheme, authBase}]`.
 5. `POST /xuper/live/openstream` → `{url: "/xuper/live/<sid>/playlist.m3u8"}`.
-6. Stremio recibe `https://<host>/xuper/live/<sid>/playlist.m3u8`; el addon reenvía la playlist y los segmentos al firmador (misma IP que pidió el token).
+6. Stremio/Tavo TV recibe la URL estable `https://<host>/xuper/live/ch/<code>/playlist.m3u8`; el addon la resuelve a la sesión vigente del canal (y abre otra si el firmador ya no la tiene, p. ej. tras un reinicio) y devuelve el playlist reescrito. Los segmentos van por `https://<host>/xuper/live/<sid>/s/<url b64>` y el addon los reenvía al firmador (misma IP que pidió el token).
+7. El firmador sanea el playlist de vivo: `#EXT-X-TARGETDURATION` nunca menor que el `#EXTINF` más largo, sin `#EXT-SEGMENT` ni `#EXT-X-ALLOW-CACHE`, `Content-Length` en el playlist y en los segmentos, CDN preferido por sesión (no se reintenta en cada refresco el CDN que responde 404) y `#EXT-X-MEDIA-SEQUENCE` siempre creciente aunque cambie el CDN.
 
 ### Cadena VOD (películas y series)
 

@@ -21,6 +21,7 @@ function readBody(req) {
 // (API PortalCore local + firmador /xuper/live y /xuper/vod).
 function createFakeXuper() {
   const calls = [];
+  const state = { livePlaylistFails: 0 };
   const shelves = {
     111: [
       { contentId: 'M1', name: 'Película Uno', contentType: 'movie', type: '1', posterUrl: 'https://img.example/public/images/m1.png', description: 'Una película', releaseTime: '2024-01-01', tags: 'Acción, Drama', score: 7.5 },
@@ -82,10 +83,13 @@ function createFakeXuper() {
       if (json.hls !== true) return send(422, 'El portal solo ofrece este título en TS/H.265, que el reproductor web no decodifica.');
       return send(200, { ok: true, url: '/xuper/vod/' + VOD_SID + '/index.m3u8', kind: 'hls', seconds: 600, source: 'x' });
     }
-    if (req.url === '/xuper/live/' + LIVE_SID + '/playlist.m3u8') return send(200, '#EXTM3U\n#EXT-X-VERSION:3\n', 'application/vnd.apple.mpegurl');
+    if (req.url === '/xuper/live/' + LIVE_SID + '/playlist.m3u8') {
+      if (state.livePlaylistFails > 0) { state.livePlaylistFails--; return send(404, 'sesion vencida', 'text/plain'); }
+      return send(200, '#EXTM3U\n#EXT-X-VERSION:3\n', 'application/vnd.apple.mpegurl');
+    }
     return send(404, { error: 'not_found' });
   });
-  return { server, calls };
+  return { server, calls, state };
 }
 
 async function freePort() {
@@ -178,13 +182,30 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     const stream = await get('/stream/tv/' + CHANNEL.id + '.json');
     assert.equal(stream.status, 200);
     assert.equal(stream.json.streams.length, 1);
-    assert.equal(stream.json.streams[0].url, 'https://addon.example/xuper/live/' + LIVE_SID + '/playlist.m3u8');
+    assert.equal(stream.json.streams[0].url, 'https://addon.example/xuper/live/ch/' + CHANNEL.code + '/playlist.m3u8');
     const open = fake.calls.find(call => call.url === '/xuper/live/openstream');
     assert.equal(open.body.channelCode, CHANNEL.code);
     assert.equal(open.body.playCode, 'pc_1');
     assert.equal(open.body.license, 'lic_1');
     assert.equal(open.body.cdns[0].host, 'cdn.example');
     assert.equal(open.body.cdns[0].scheme, 'http');
+  });
+
+  await t.test('URL estable del canal sirve el playlist del firmador', async () => {
+    const playlist = await get('/xuper/live/ch/' + CHANNEL.code + '/playlist.m3u8');
+    assert.equal(playlist.status, 200);
+    assert.ok(playlist.text.startsWith('#EXTM3U'));
+    assert.equal(playlist.headers.get('access-control-allow-origin'), '*');
+  });
+
+  await t.test('URL estable del canal reabre la sesion si el firmador la perdio', async () => {
+    const opensBefore = fake.calls.filter(call => call.url === '/xuper/live/openstream').length;
+    fake.state.livePlaylistFails = 1;
+    const playlist = await get('/xuper/live/ch/' + CHANNEL.code + '/playlist.m3u8');
+    assert.equal(playlist.status, 200);
+    assert.ok(playlist.text.startsWith('#EXTM3U'));
+    const opensAfter = fake.calls.filter(call => call.url === '/xuper/live/openstream').length;
+    assert.equal(opensAfter, opensBefore + 1);
   });
 
   await t.test('proxy inverso /xuper/* hacia el firmador', async () => {

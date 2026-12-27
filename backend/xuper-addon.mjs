@@ -29,7 +29,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.3';
+const ADDON_VERSION = '2.0.4';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const PREFIX_LIVE = 'chuperpicante_';
 const PREFIX_MOVIE = 'chupervod_m_';
@@ -330,15 +330,28 @@ function rememberStream(key, value, seconds) {
   remember(streamCache, key, { value, expiresAt: Date.now() + ttl * 1000 });
 }
 
-async function liveStream(channel) {
-  const key = 'live:' + channel.code;
-  let resolved = cachedStream(key);
-  if (!resolved) {
-    const opened = await resolver.openLive(channel.code);
-    resolved = { url: opened.url, kind: opened.kind };
-    rememberStream(key, resolved, opened.seconds);
+const liveOpening = new Map();
+
+function openLiveCached(code, force) {
+  const key = 'live:' + code;
+  if (!force) {
+    const hit = cachedStream(key);
+    if (hit) return Promise.resolve(hit);
   }
-  return resolved;
+  let pending = liveOpening.get(key);
+  if (!pending) {
+    pending = resolver.openLive(code).then(opened => {
+      const resolved = { url: opened.url, kind: opened.kind };
+      rememberStream(key, resolved, opened.seconds);
+      return resolved;
+    }).finally(() => liveOpening.delete(key));
+    liveOpening.set(key, pending);
+  }
+  return pending;
+}
+
+async function liveStream(channel) {
+  return openLiveCached(channel.code, false);
 }
 
 async function vodStream(contentId, seriesContentId, durationSeconds) {
@@ -501,7 +514,7 @@ async function handleStream(req, res, base, type, id) {
           name: 'CHUPERPICANTETV',
           title: channel.name + ' · En vivo',
           description: 'Xuper · TV en vivo (' + (resolved.kind === 'hls' ? 'HLS' : 'Directo') + ')',
-          url: base + resolved.url,
+          url: base + liveChannelPath(channel.code),
           behaviorHints: { notWebReady: false }
         }));
       }
@@ -542,6 +555,44 @@ async function handleStream(req, res, base, type, id) {
   return sendJson(req, res, 200, { streams });
 }
 
+function liveChannelPath(code) {
+  return '/xuper/live/ch/' + encodeURIComponent(code) + '/playlist.m3u8';
+}
+
+// Playlist de una URL estable de canal: si la sesion del firmador murio
+// (reinicio del addon o del proxy, o sesion vencida) se abre otra y el
+// reproductor sigue con la misma URL sin quedarse en 404.
+async function serveStableLivePlaylist(req, res, code) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let resolved;
+    try {
+      resolved = await openLiveCached(code, attempt > 0);
+    } catch (error) {
+      console.error('[xuper-addon] live ' + code + ' no abrio: ' + (error && error.message ? error.message : 'error'));
+      break;
+    }
+    let response = null;
+    let text = '';
+    try {
+      response = await fetch(PROXY_URL + resolved.url, { signal: AbortSignal.timeout(15000) });
+      text = await response.text();
+    } catch (error) {
+      response = null;
+    }
+    if (response && response.status === 200 && text.indexOf('#EXTM3U') >= 0) {
+      res.writeHead(200, {
+        'content-type': response.headers.get('content-type') || 'application/vnd.apple.mpegurl; charset=utf-8',
+        'content-length': String(Buffer.byteLength(text, 'utf8')),
+        'cache-control': 'no-store'
+      });
+      return res.end(req.method === 'HEAD' ? undefined : text);
+    }
+    if (response && response.status !== 404) break;
+  }
+  res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+  res.end('canal en vivo no disponible');
+}
+
 function proxyToXuper(req, res) {
   const target = new URL(req.url, PROXY_URL);
   const headers = {};
@@ -574,6 +625,8 @@ async function handleRequest(req, res) {
 
   const url = new URL(req.url, 'http://localhost');
   const rawPath = url.pathname;
+  const stableLiveMatch = /^\/xuper\/live\/ch\/([^/]+)\/playlist\.m3u8$/.exec(rawPath);
+  if (stableLiveMatch) return serveStableLivePlaylist(req, res, safeDecode(stableLiveMatch[1]));
   if (rawPath.startsWith('/xuper/')) return proxyToXuper(req, res);
 
   const base = baseFromRequest(req);
