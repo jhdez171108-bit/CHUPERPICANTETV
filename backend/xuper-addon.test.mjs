@@ -157,6 +157,7 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     assert.equal(manifest.id, 'com.chuperpicantetv.live');
     assert.deepEqual(manifest.types, ['tv', 'movie', 'series']);
     assert.deepEqual(manifest.idPrefixes, ['chuperpicante_', 'chupervod_']);
+    assert.deepEqual(manifest.resources, ['catalog', 'meta', 'stream']);
     assert.deepEqual(manifest.catalogs.map(c => c.id), ['chuperpicantetv_live', 'chuperpicantetv_peliculas', 'chuperpicantetv_series']);
     const movieCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_peliculas');
     const genreExtra = movieCatalog.extra.find(e => e.name === 'genre');

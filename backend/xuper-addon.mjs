@@ -29,7 +29,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.2';
+const ADDON_VERSION = '2.0.3';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const PREFIX_LIVE = 'chuperpicante_';
 const PREFIX_MOVIE = 'chupervod_m_';
@@ -388,13 +388,12 @@ async function buildManifest(base) {
     name: 'CHUPERPICANTETV',
     description: 'TV en vivo, películas y series (Xuper).',
     logo: base + '/logo.svg',
-    resources: [
-      'catalog',
-      { name: 'meta', types: ['tv', 'movie', 'series'], idPrefixes: [PREFIX_LIVE, 'chupervod_'] },
-      { name: 'stream', types: ['tv', 'movie', 'series'], idPrefixes: [PREFIX_LIVE, 'chupervod_'] }
-    ],
+    // Recursos como texto simple (forma que TavoTV/Roku reconocen, igual que
+    // los addons superxlatino/combo); los prefijos van a nivel de manifiesto.
+    resources: ['catalog', 'meta', 'stream'],
     types: ['tv', 'movie', 'series'],
     idPrefixes: [PREFIX_LIVE, 'chupervod_'],
+    behaviorHints: { configurable: false },
     catalogs: [
       { type: 'tv', id: LIVE_CATALOG_ID, name: 'CHUPERPICANTETV · TV en vivo', extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }] },
       ...vodCatalogs
