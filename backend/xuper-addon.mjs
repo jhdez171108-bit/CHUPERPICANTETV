@@ -20,7 +20,10 @@ import { createXuperResolver, parseDurationSeconds } from './xuper-upstream.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
-const channelsPath = path.join(root, 'data', 'channels.json');
+const channelsPath = process.env.XUPER_CHANNELS_PATH
+  ? path.resolve(process.env.XUPER_CHANNELS_PATH)
+  : path.join(root, 'data', 'channels.json');
+const CHANNELS_REFRESH_MS = Math.max(50, Number(process.env.XUPER_CHANNELS_REFRESH_MS) || 6 * 60 * 60 * 1000);
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -29,7 +32,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.4';
+const ADDON_VERSION = '2.0.5';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const PREFIX_LIVE = 'chuperpicante_';
 const PREFIX_MOVIE = 'chupervod_m_';
@@ -51,8 +54,8 @@ const catalogsById = new Map(VOD_CATALOGS.map(def => [def.type + ':' + def.id, d
 
 const resolver = createXuperResolver({ baseUrl: PROXY_URL, logger: message => console.log(message) });
 
-const channels = readChannels();
-const channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+let channels = readChannels();
+let channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
 
 const tabCache = new Map();
 const genreCache = new Map();
@@ -69,6 +72,60 @@ function readChannels() {
 
 function makeChannelId(code) {
   return PREFIX_LIVE + String(code).replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+// La lista de canales en vivo se refresca con el catálogo vigente del portal
+// (v6/getLiveData a través del proxy): entran los canales nuevos y los que
+// Xuper retira (p. ej. La Granja VIP 2 HD) dejan de aparecer en el catálogo.
+function catalogChannelRows(list) {
+  const rows = [];
+  const seen = new Set();
+  for (const entry of Array.isArray(list) ? list : []) {
+    if (!entry) continue;
+    const code = String(entry.channelCode || '').trim();
+    const name = String(entry.name || '').trim();
+    if (!code || !name || seen.has(code)) continue;
+    seen.add(code);
+    const poster = Array.isArray(entry.posterList) && entry.posterList[0] && entry.posterList[0].fileUrl ? entry.posterList[0].fileUrl : '';
+    const logo = String(entry.posterUrl || poster || '').trim();
+    rows.push(stripUndefined({ code, name, logo }));
+  }
+  return rows;
+}
+
+async function refreshChannels() {
+  try {
+    const response = await fetch(PROXY_URL + '/api/portalCore/v6/getLiveData', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ columnId: 76182, pageNum: 1, pageSize: 3000 }),
+      signal: AbortSignal.timeout(30000)
+    });
+    const envelope = await response.json().catch(() => null);
+    const list = envelope && envelope.data && Array.isArray(envelope.data.channelList) ? envelope.data.channelList : [];
+    const rows = catalogChannelRows(list);
+    if (rows.length < 50) return false;
+    const serialized = JSON.stringify(rows);
+    if (serialized === JSON.stringify(channels)) return true;
+    const temp = channelsPath + '.tmp';
+    fs.writeFileSync(temp, serialized + '\n', 'utf8');
+    fs.renameSync(temp, channelsPath);
+    channels = rows;
+    channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+    console.log('[xuper-addon] lista de canales actualizada desde el portal: ' + rows.length + ' canales');
+    return true;
+  } catch (error) {
+    console.log('[xuper-addon] no se pudo actualizar la lista de canales: ' + (error && error.message ? error.message : 'error'));
+    return false;
+  }
+}
+
+function scheduleChannelRefresh(delayMs) {
+  const timer = setTimeout(async () => {
+    const ok = await refreshChannels();
+    scheduleChannelRefresh(ok ? CHANNELS_REFRESH_MS : 60 * 1000);
+  }, delayMs);
+  timer.unref();
 }
 
 function safeDecode(value) {
@@ -702,6 +759,7 @@ const server = http.createServer((req, res) => {
 });
 
 startProxy();
+scheduleChannelRefresh(Math.min(5000, CHANNELS_REFRESH_MS));
 server.listen(PORT, HOST, () => {
   console.log('[CHUPERPICANTETV] addon + proxy Xuper escuchando en http://' + HOST + ':' + PORT +
     ' (proxy interno ' + PROXY_URL + ')');

@@ -4,10 +4,19 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const LIVE_SID = 'a'.repeat(24);
 const VOD_SID = 'b'.repeat(24);
-const CHANNEL = { id: 'chuperpicante_cyx_15CAE4C75B0419A85A0E_720p', code: 'cyx_15CAE4C75B0419A85A0E_720p' };
+const CHANNEL = { id: 'chuperpicante_cyx_93531158996778016', code: 'cyx_93531158996778016' };
+
+// Catálogo de canales tal como lo entrega el portal (v6/getLiveData).
+function liveCatalogFromDisk() {
+  const rows = JSON.parse(fs.readFileSync(new URL('../data/channels.json', import.meta.url), 'utf8'));
+  return rows.map(row => ({ channelCode: row.code, name: row.name, posterUrl: row.logo }));
+}
 
 function readBody(req) {
   return new Promise(resolve => {
@@ -19,9 +28,10 @@ function readBody(req) {
 
 // Proxy Xuper simulado: responde los mismos sobres que xuper-proxy/server.js
 // (API PortalCore local + firmador /xuper/live y /xuper/vod).
-function createFakeXuper() {
+function createFakeXuper(options) {
   const calls = [];
   const state = { livePlaylistFails: 0 };
+  const liveCatalog = options && options.liveCatalog ? options.liveCatalog : liveCatalogFromDisk();
   const shelves = {
     111: [
       { contentId: 'M1', name: 'Película Uno', contentType: 'movie', type: '1', posterUrl: 'https://img.example/public/images/m1.png', description: 'Una película', releaseTime: '2024-01-01', tags: 'Acción, Drama', score: 7.5 },
@@ -73,6 +83,7 @@ function createFakeXuper() {
     if (req.url === '/api/portalCore/v8/active') return send(200, ok({ userId: '1', userToken: 'tok', portalCodeList: [{ portalCode: 'masnew' }] }));
     if (req.url === '/api/portalCore/v4/startPlayLive') return send(200, ok({ channelCode: json.channelCode, liveAddressList: [{ playCode: 'pc_1', license: 'lic_1', quality: '1' }] }));
     if (req.url === '/api/portalCore/v14/getSlbInfo') return send(200, ok(slb));
+    if (req.url === '/api/portalCore/v6/getLiveData') return send(200, ok({ channelList: liveCatalog, channelListTotalSize: liveCatalog.length }));
     if (req.url === '/api/portalCore/getNextColumns') return send(200, ok({ recommendList: [{ name: 'All', columnId: 111, assetList: [] }, { name: 'HBO Movie', columnId: 222, assetList: [] }] }));
     if (req.url === '/api/portalCore/v3/getShelveData') return send(200, ok({ columnId: json.columnId, totalSize: (shelves[json.columnId] || []).length, assetListTotalSize: (shelves[json.columnId] || []).length, assetList: shelves[json.columnId] || [], hasMore: false }));
     if (req.url === '/api/portalCore/v4/getItemData') return send(200, ok({ assetData: items[json.contentId + '|' + json.type] || null }));
@@ -135,11 +146,13 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
   const fakeUrl = `http://127.0.0.1:${fake.server.address().port}`;
   const port = await freePort();
   const entry = fileURLToPath(new URL('./xuper-addon.mjs', import.meta.url));
+  const testChannels = path.join(os.tmpdir(), 'chuper-channels-test-' + process.pid + '-' + port + '.json');
+  fs.copyFileSync(fileURLToPath(new URL('../data/channels.json', import.meta.url)), testChannels);
   const child = spawn(process.execPath, [entry], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', XUPER_ADDON_NO_PROXY: '1', XUPER_UPSTREAM_URL: fakeUrl, ADDON_BASE_URL: 'https://addon.example' },
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', XUPER_ADDON_NO_PROXY: '1', XUPER_UPSTREAM_URL: fakeUrl, ADDON_BASE_URL: 'https://addon.example', XUPER_CHANNELS_PATH: testChannels },
     stdio: 'ignore'
   });
-  t.after(() => { child.kill('SIGTERM'); fake.server.close(); });
+  t.after(() => { child.kill('SIGTERM'); fake.server.close(); try { fs.unlinkSync(testChannels); } catch { /* ya no está */ } });
 
   const base = `http://127.0.0.1:${port}`;
   const get = async path => {
@@ -285,4 +298,37 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     assert.equal(stream.status, 200);
     assert.deepEqual(stream.json.streams, []);
   });
+});
+
+test('addon Xuper: la lista de canales se actualiza con el catálogo vigente del portal', async t => {
+  const fresh = [];
+  for (let i = 0; i < 60; i++) fresh.push({ channelCode: 'cyx_NUEVO' + i, name: 'Canal Nuevo ' + i, posterUrl: 'https://img.example/n' + i + '.png' });
+  fresh[0] = { channelCode: 'cyx_B5C85616AD2DC7C6D66A83E3', name: 'GH VIP S9 HD', posterUrl: 'https://img.example/gh.png' };
+  const fake = createFakeXuper({ liveCatalog: fresh });
+  await new Promise(resolve => fake.server.listen(0, '127.0.0.1', resolve));
+  const fakeUrl = 'http://127.0.0.1:' + fake.server.address().port;
+  const port = await freePort();
+  const tmpChannels = path.join(os.tmpdir(), 'chuper-channels-refresh-' + process.pid + '-' + port + '.json');
+  fs.writeFileSync(tmpChannels, JSON.stringify([{ code: 'cyx_VIEJO', name: 'Canal Viejo', logo: 'https://img.example/v.png' }]) + '\n', 'utf8');
+  const entry = fileURLToPath(new URL('./xuper-addon.mjs', import.meta.url));
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', XUPER_ADDON_NO_PROXY: '1', XUPER_UPSTREAM_URL: fakeUrl, ADDON_BASE_URL: '', XUPER_CHANNELS_PATH: tmpChannels, XUPER_CHANNELS_REFRESH_MS: '100' },
+    stdio: 'ignore'
+  });
+  t.after(() => { child.kill('SIGTERM'); fake.server.close(); try { fs.unlinkSync(tmpChannels); } catch { /* ya no está */ } });
+  const base = 'http://127.0.0.1:' + port;
+  let first = null;
+  for (let i = 0; i < 80 && !first; i++) {
+    try {
+      const page = await (await fetch(base + '/catalog/tv/chuperpicantetv_live.json')).json();
+      if (page.metas && page.metas[0] && page.metas[0].name === 'GH VIP S9 HD') first = page.metas[0];
+    } catch { /* aún arrancando */ }
+    if (!first) await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(first, 'el catálogo debe mostrar el canal nuevo del portal');
+  const saved = JSON.parse(fs.readFileSync(tmpChannels, 'utf8'));
+  assert.equal(saved.length, 60);
+  assert.equal(saved[0].code, 'cyx_B5C85616AD2DC7C6D66A83E3');
+  assert.equal(saved[0].logo, 'https://img.example/gh.png');
+  assert.ok(!saved.some(row => row.code === 'cyx_VIEJO'));
 });

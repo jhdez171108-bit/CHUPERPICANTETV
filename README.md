@@ -92,7 +92,7 @@ Identificadores: `chuperpicante_<code>` (canales), `chupervod_m_<contentId>` (pe
 
 - Requiere el proxy Xuper vivo (licencias, sesión y CDN en memoria). El job de Actions lo mantiene y se reinicia cada ~5 h 33 min; las URLs de stream abiertas antes del reinicio dejan de servir y Stremio pide una nueva al pulsar reproducir.
 - El VOD del portal es TS/H.265: el addon lo sirve como HLS (`index.m3u8` por rangos). El reproductor debe soportar HEVC (Stremio de escritorio/móvil/TV; el navegador web depende del códec del sistema).
-- El catálogo de TV sale de `data/channels.json` (1034 canales públicos). Los catálogos VOD salen de la pestaña Películas/Series del portal (listado «All» y filas por género/búsqueda).
+- El catálogo de TV sale de `data/channels.json` (1034 canales públicos, orden del portal) y se refresca solo cada 6 h con `v6/getLiveData` del portal (a través del proxy): entran los canales nuevos y salen los que Xuper retira (p. ej. La Granja VIP 2 HD, que ya no existe en el catálogo y daba 404). Los catálogos VOD salen de la pestaña Películas/Series del portal (listado «All» y filas por género/búsqueda).
 - El ZIP original de Xuper pedía permanecer privado; ahora el proxy y los catálogos de respaldo viven en el repo (`xuper-proxy/`, `tools/region-dumped/`), sin tokens ni licencias guardadas.
 
 ## Desarrollo
