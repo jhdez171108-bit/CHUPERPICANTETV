@@ -17,6 +17,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createXuperResolver, parseDurationSeconds } from './xuper-upstream.mjs';
+import { LIVE_CATEGORIES, categoryKeyForChannel } from './channel-categories.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -24,6 +25,10 @@ const channelsPath = process.env.XUPER_CHANNELS_PATH
   ? path.resolve(process.env.XUPER_CHANNELS_PATH)
   : path.join(root, 'data', 'channels.json');
 const CHANNELS_REFRESH_MS = Math.max(50, Number(process.env.XUPER_CHANNELS_REFRESH_MS) || 6 * 60 * 60 * 1000);
+// Canales que se ocultan del catálogo aunque el portal los siga publicando
+// (códigos separados por coma en XUPER_HIDE_CHANNELS).
+const HIDDEN_CHANNELS = new Set(String(process.env.XUPER_HIDE_CHANNELS || '')
+  .split(',').map(code => code.trim()).filter(Boolean));
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -32,8 +37,9 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.5';
+const ADDON_VERSION = '2.0.6';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
+const LIVE_CATEGORY_PREFIX = LIVE_CATALOG_ID + '_';
 const PREFIX_LIVE = 'chuperpicante_';
 const PREFIX_MOVIE = 'chupervod_m_';
 const PREFIX_SERIES = 'chupervod_s_';
@@ -54,8 +60,51 @@ const catalogsById = new Map(VOD_CATALOGS.map(def => [def.type + ':' + def.id, d
 
 const resolver = createXuperResolver({ baseUrl: PROXY_URL, logger: message => console.log(message) });
 
-let channels = readChannels();
-let channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+let channels = [];
+let channelsById = new Map();
+let channelsByCategory = new Map();
+indexChannels(readChannels());
+
+// Agrupa los canales por categoria (el portal no las trae): cada canal cae en
+// una sola y dentro de cada categoria se ordena por nombre para encontrar
+// facil. «Todos» conserva el orden del portal.
+function indexChannels(rows) {
+  channels = HIDDEN_CHANNELS.size ? rows.filter(channel => !HIDDEN_CHANNELS.has(channel.code)) : rows;
+  channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+  const groups = new Map(LIVE_CATEGORIES.map(category => [category.key, []]));
+  for (const channel of channels) {
+    const key = categoryKeyForChannel(channel.name);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(channel);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
+  }
+  channelsByCategory = groups;
+}
+
+function normalizeLabel(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+function categoryForCatalogId(catalogId) {
+  if (!String(catalogId || '').startsWith(LIVE_CATEGORY_PREFIX)) return null;
+  const key = catalogId.slice(LIVE_CATEGORY_PREFIX.length);
+  return LIVE_CATEGORIES.find(category => category.key === key) || null;
+}
+
+function categoryKeyForGenre(genre) {
+  const wanted = normalizeLabel(genre);
+  if (!wanted) return '';
+  const found = LIVE_CATEGORIES.find(category => normalizeLabel(category.label) === wanted || category.key === wanted);
+  return found ? found.key : '';
+}
+
+function channelDescription(channel) {
+  const key = categoryKeyForChannel(channel.name);
+  const category = LIVE_CATEGORIES.find(item => item.key === key);
+  return 'Canal de televisión en vivo' + (category && category.key !== 'otros' ? ' · ' + category.label : '');
+}
 
 const tabCache = new Map();
 const genreCache = new Map();
@@ -105,13 +154,13 @@ async function refreshChannels() {
     const list = envelope && envelope.data && Array.isArray(envelope.data.channelList) ? envelope.data.channelList : [];
     const rows = catalogChannelRows(list);
     if (rows.length < 50) return false;
+    const visible = HIDDEN_CHANNELS.size ? rows.filter(channel => !HIDDEN_CHANNELS.has(channel.code)) : rows;
     const serialized = JSON.stringify(rows);
-    if (serialized === JSON.stringify(channels)) return true;
+    if (JSON.stringify(visible) === JSON.stringify(channels)) return true;
     const temp = channelsPath + '.tmp';
     fs.writeFileSync(temp, serialized + '\n', 'utf8');
     fs.renameSync(temp, channelsPath);
-    channels = rows;
-    channelsById = new Map(channels.map(channel => [makeChannelId(channel.code), channel]));
+    indexChannels(rows);
     console.log('[xuper-addon] lista de canales actualizada desde el portal: ' + rows.length + ' canales');
     return true;
   } catch (error) {
@@ -452,6 +501,8 @@ async function buildManifest(base) {
     extra.push({ name: 'skip', isRequired: false });
     return { type: def.type, id: def.id, name: def.name, extra };
   }));
+  const liveCategories = LIVE_CATEGORIES.filter(category => (channelsByCategory.get(category.key) || []).length > 0);
+  const liveGenreOptions = liveCategories.map(category => category.label);
   const manifest = stripUndefined({
     id: ADDON_ID,
     version: ADDON_VERSION,
@@ -465,7 +516,17 @@ async function buildManifest(base) {
     idPrefixes: [PREFIX_LIVE, 'chupervod_'],
     behaviorHints: { configurable: false },
     catalogs: [
-      { type: 'tv', id: LIVE_CATALOG_ID, name: 'CHUPERPICANTETV · TV en vivo', extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }] },
+      { type: 'tv', id: LIVE_CATALOG_ID, name: 'CHUPERPICANTETV · TV en vivo', extra: [
+        { name: 'genre', options: liveGenreOptions, isRequired: false },
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false }
+      ] },
+      ...liveCategories.map(category => ({
+        type: 'tv',
+        id: LIVE_CATEGORY_PREFIX + category.key,
+        name: 'CHUPERPICANTETV · ' + category.label,
+        extra: [{ name: 'search', isRequired: false }, { name: 'skip', isRequired: false }]
+      })),
       ...vodCatalogs
     ]
   });
@@ -508,8 +569,10 @@ function parseExtra(rawExtra, searchParams) {
 
 async function handleCatalog(req, res, base, type, catalogId, rawExtra, searchParams) {
   const extra = parseExtra(rawExtra, searchParams);
-  if (type === 'tv' && catalogId === LIVE_CATALOG_ID) {
-    let rows = channels;
+  const liveCategory = type === 'tv' ? categoryForCatalogId(catalogId) : null;
+  if (type === 'tv' && (catalogId === LIVE_CATALOG_ID || liveCategory)) {
+    const genreKey = liveCategory ? liveCategory.key : categoryKeyForGenre(extra.genre);
+    let rows = genreKey ? (channelsByCategory.get(genreKey) || []) : channels;
     if (extra.search) {
       const wanted = extra.search.toLowerCase();
       rows = rows.filter(channel => channel.name.toLowerCase().includes(wanted));
@@ -519,7 +582,8 @@ async function handleCatalog(req, res, base, type, catalogId, rawExtra, searchPa
       type: 'tv',
       name: channel.name,
       poster: imageUrl(base, channel.logo, 240, 240),
-      description: 'Canal de televisión en vivo'
+      description: channelDescription(channel),
+      genres: [LIVE_CATEGORIES.find(item => item.key === categoryKeyForChannel(channel.name)).label]
     }));
     return sendJson(req, res, 200, { metas });
   }
@@ -546,7 +610,8 @@ async function handleMeta(req, res, base, type, id) {
         type: 'tv',
         name: channel.name,
         poster: imageUrl(base, channel.logo, 300, 300),
-        description: 'Canal de televisión en vivo'
+        description: channelDescription(channel),
+        genres: [LIVE_CATEGORIES.find(item => item.key === categoryKeyForChannel(channel.name)).label]
       });
     }
   } else if (type === 'movie' && id.startsWith(PREFIX_MOVIE)) {

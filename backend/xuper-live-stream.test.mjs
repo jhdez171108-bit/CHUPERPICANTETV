@@ -16,8 +16,15 @@ function authBaseFor(port) {
 // CDN simulado: /live/<code>.m3u8 devuelve un manifiesto estilo Xuper (con
 // tags propietarios y TARGETDURATION corto a proposito) y /seg/* el segmento.
 function startCdn(options) {
+  options = options || {};
   const hits = { playlist: 0, segment: 0 };
-  const state = { status: options.status || 200, sequence: options.sequence === undefined ? 100 : options.sequence };
+  const state = {
+    status: options.status || 200,
+    sequence: options.sequence === undefined ? 100 : options.sequence,
+    first: options.first === undefined ? 0 : options.first
+  };
+  const durations = options.durations || [6.006, 4.004];
+  const count = options.count === undefined ? durations.length : options.count;
   return new Promise(resolve => {
     const server = http.createServer((req, res) => {
       const path = String(req.url || '').split('?')[0];
@@ -37,18 +44,22 @@ function startCdn(options) {
       }
       const port = server.address().port;
       const target = options.targetDuration || 5;
-      const durations = options.durations || [6.006, 4.004];
       const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-ALLOW-CACHE:YES', '#EXT-X-MEDIA-SEQUENCE:' + state.sequence,
         '#EXT-X-TARGETDURATION:' + target];
-      for (let i = 0; i < durations.length; i++) {
-        lines.push('#EXT-SEGMENT:0-10,11-20/rd=' + (1000 + i));
-        lines.push('#EXTINF:' + durations[i].toFixed(3) + ', no desc');
-        lines.push('http://127.0.0.1:' + port + '/seg/' + i + '.ts?rd=' + (1000 + i));
+      for (let i = 0; i < count; i++) {
+        const index = state.first + i;
+        const duration = durations[i % durations.length];
+        lines.push('#EXT-SEGMENT:0-10,11-20/rd=' + index);
+        lines.push('#EXTINF:' + duration.toFixed(3) + ', no desc');
+        lines.push('http://127.0.0.1:' + port + '/seg/' + index + '.ts?rd=' + index);
       }
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
       res.end(lines.join('\n') + '\n');
     });
-    server.listen(0, '127.0.0.1', () => resolve({ server, hits, state, port: server.address().port }));
+    server.listen(0, '127.0.0.1', () => resolve({
+      server, hits, state, port: server.address().port,
+      advance(n) { state.first += n; state.sequence += n; }
+    }));
   });
 }
 
@@ -179,7 +190,16 @@ function sequenceOf(playlist) {
   return m ? Number(m[1]) : null;
 }
 
-test('live-stream: la secuencia no retrocede al cambiar de CDN con numeracion distinta', async () => {
+function segmentsOf(playlist) {
+  return playlist.split('\n').filter(line => line.indexOf('/xuper/live/') === 0);
+}
+
+function decodeSegment(line) {
+  const b64 = line.split('/s/')[1].replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(b64, 'base64').toString('utf8');
+}
+
+test('live-stream: al cambiar de CDN la ventana conserva los segmentos y la secuencia no retrocede', async () => {
   const high = await startCdn({ sequence: 500 });
   const low = await startCdn({ sequence: 100 });
   const manager = createLiveStreamManager({});
@@ -189,14 +209,27 @@ test('live-stream: la secuencia no retrocede al cambiar de CDN con numeracion di
     const opened = await openLive(proxyBase, [cdnEntry(high.port), cdnEntry(low.port)]);
     const first = await (await fetch(proxyBase + opened.url)).text();
     assert.equal(sequenceOf(first), 500);
-    // El CDN activo deja de servir: el proxy cae al otro, que numera en 100.
+    assert.equal(segmentsOf(first).length, 2);
+    // El CDN activo deja de servir: el proxy cae al otro, que numera en 100
+    // y va dos segmentos por delante.
     high.state.status = 404;
+    low.advance(2);
     const second = await (await fetch(proxyBase + opened.url)).text();
-    assert.equal(sequenceOf(second), 501);
-    // Y sigue creciendo con el CDN nuevo (100 -> 101 se vuelve 502).
-    low.state.sequence = 101;
+    assert.equal(sequenceOf(second), 500);
+    assert.equal(segmentsOf(second).length, 4);
+    assert.deepEqual(segmentsOf(second).map(decodeSegment), [
+      'http://127.0.0.1:' + high.port + '/seg/0.ts?rd=0',
+      'http://127.0.0.1:' + high.port + '/seg/1.ts?rd=1',
+      'http://127.0.0.1:' + low.port + '/seg/2.ts?rd=2',
+      'http://127.0.0.1:' + low.port + '/seg/3.ts?rd=3'
+    ]);
+    // Y sigue creciendo con el CDN nuevo: dos segmentos mas, numeros +1.
+    low.advance(2);
     const third = await (await fetch(proxyBase + opened.url)).text();
-    assert.equal(sequenceOf(third), 502);
+    assert.equal(sequenceOf(third), 500);
+    assert.equal(segmentsOf(third).length, 6);
+    // El primer segmento de la ventana sigue siendo el mismo numero 500.
+    assert.equal(decodeSegment(segmentsOf(third)[0]), 'http://127.0.0.1:' + high.port + '/seg/0.ts?rd=0');
   } finally {
     proxy.close();
     high.server.close();
@@ -204,7 +237,7 @@ test('live-stream: la secuencia no retrocede al cambiar de CDN con numeracion di
   }
 });
 
-test('live-stream: un retroceso pequeno de la misma senal se queda en el ultimo numero', async () => {
+test('live-stream: un retroceso o salto en la numeracion del CDN no altera la secuencia propia', async () => {
   const cdn = await startCdn({ sequence: 14028 });
   const manager = createLiveStreamManager({});
   const proxy = await startProxy(manager);
@@ -212,10 +245,58 @@ test('live-stream: un retroceso pequeno de la misma senal se queda en el ultimo 
     const proxyBase = baseOf(proxy);
     const opened = await openLive(proxyBase, [cdnEntry(cdn.port)]);
     assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14028);
+    // Retroceso pequeno del portal: el segmento nuevo es el 2 y recibe 14030.
+    cdn.advance(2);
     cdn.state.sequence = 14027;
     assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14028);
-    cdn.state.sequence = 14029;
-    assert.equal(sequenceOf(await (await fetch(proxyBase + opened.url)).text()), 14029);
+    // Salto grande del portal: los numeros propios siguen +1.
+    cdn.advance(2);
+    cdn.state.sequence = 78107;
+    const playlist = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(playlist), 14028);
+    assert.equal(segmentsOf(playlist).length, 6);
+  } finally {
+    proxy.close();
+    cdn.server.close();
+  }
+});
+
+test('live-stream: ventana propia de 12 segmentos (60 s) con secuencia +1 y segmentos viejos servidos', async () => {
+  const cdn = await startCdn({ sequence: 1000, durations: [5.005, 5.005, 5.005, 5.005, 5.005, 5.005], count: 6 });
+  const manager = createLiveStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openLive(proxyBase, [cdnEntry(cdn.port)]);
+    let playlist = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(playlist), 1000);
+    assert.equal(segmentsOf(playlist).length, 6);
+    assert.match(playlist, /#EXT-X-TARGETDURATION:5\n/);
+    // El CDN avanza 9 segmentos (45 s): la ventana se llena hasta 12 y
+    // descarta los 3 mas viejos, como cualquier HLS en vivo.
+    for (let step = 0; step < 9; step++) {
+      cdn.advance(1);
+      playlist = await (await fetch(proxyBase + opened.url)).text();
+    }
+    const segments = segmentsOf(playlist);
+    assert.equal(segments.length, 12);
+    assert.equal(sequenceOf(playlist), 1003);
+    assert.match(playlist, /#EXTINF:5\.005, no desc\n/);
+    // El CDN ya solo publica los segmentos 9..14, pero el proxy conserva y
+    // sirve los 3..14: el mas viejo (3) responde completo.
+    assert.equal(decodeSegment(segments[0]), 'http://127.0.0.1:' + cdn.port + '/seg/3.ts?rd=3');
+    assert.equal(decodeSegment(segments[11]), 'http://127.0.0.1:' + cdn.port + '/seg/14.ts?rd=14');
+    const oldest = await fetch(proxyBase + segments[0]);
+    assert.equal(oldest.status, 200);
+    assert.equal(Number(oldest.headers.get('content-length')), SEGMENT.length);
+    assert.ok(Buffer.from(await oldest.arrayBuffer()).equals(SEGMENT));
+    // Un salto grande de la secuencia del portal no rompe la numeracion propia.
+    cdn.advance(1);
+    cdn.state.sequence = 78107;
+    playlist = await (await fetch(proxyBase + opened.url)).text();
+    assert.equal(sequenceOf(playlist), 1004);
+    assert.equal(segmentsOf(playlist).length, 12);
+    assert.equal(decodeSegment(segmentsOf(playlist)[11]), 'http://127.0.0.1:' + cdn.port + '/seg/15.ts?rd=15');
   } finally {
     proxy.close();
     cdn.server.close();

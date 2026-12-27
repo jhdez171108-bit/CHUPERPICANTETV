@@ -62,7 +62,7 @@ node backend/xuper-addon.mjs
 # addon en http://127.0.0.1:8787/manifest.json  (proxy Xuper interno en 127.0.0.1:8788)
 ```
 
-Variables: `PORT` (8787), `HOST` (0.0.0.0), `XUPER_PROXY_PORT` (8788, puerto interno del proxy), `ADDON_BASE_URL` (opcional; si falta se deduce del `Host` de la petición), `XUPER_UPSTREAM_URL` (opcional; proxy ya arrancado aparte), `XUPER_ADDON_NO_PROXY=1` (no lanzar el proxy hijo).
+Variables: `PORT` (8787), `HOST` (0.0.0.0), `XUPER_PROXY_PORT` (8788, puerto interno del proxy), `ADDON_BASE_URL` (opcional; si falta se deduce del `Host` de la petición), `XUPER_UPSTREAM_URL` (opcional; proxy ya arrancado aparte), `XUPER_ADDON_NO_PROXY=1` (no lanzar el proxy hijo). `XUPER_HIDE_CHANNELS` (códigos de canal separados por coma que no deben aparecer en el catálogo, p. ej. `cyx_93531158996778016` para ocultar ECDF).
 
 `backend/server.mjs` sigue siendo el addon mínimo (solo TV, streams estáticos autorizados) que usan los tests anteriores.
 
@@ -78,7 +78,8 @@ Xuper decide el perfil según la IP que lo consulta: desde Latinoamérica (Perú
 ## Endpoints del addon
 
 - `GET /manifest.json`
-- `GET /catalog/tv/chuperpicantetv_live.json` (+ `search=`, `skip=`)
+- `GET /catalog/tv/chuperpicantetv_live.json` (+ `genre=`, `search=`, `skip=`)
+- `GET /catalog/tv/chuperpicantetv_live_<categoria>.json` (+ `search=`, `skip=`) — un catálogo por categoría: `deportes`, `noticias`, `peliculas`, `series`, `infantil`, `documentales`, `musica`, `24_7`, `religion`, `abiertos`, `otros`
 - `GET /catalog/movie/chuperpicantetv_peliculas.json` (+ `genre=`, `search=`, `skip=`)
 - `GET /catalog/series/chuperpicantetv_series.json` (+ `genre=`, `search=`, `skip=`)
 - `GET /meta/{tv|movie|series}/<id>.json`
@@ -92,7 +93,9 @@ Identificadores: `chuperpicante_<code>` (canales), `chupervod_m_<contentId>` (pe
 
 - Requiere el proxy Xuper vivo (licencias, sesión y CDN en memoria). El job de Actions lo mantiene y se reinicia cada ~5 h 33 min; las URLs de stream abiertas antes del reinicio dejan de servir y Stremio pide una nueva al pulsar reproducir.
 - El VOD del portal es TS/H.265: el addon lo sirve como HLS (`index.m3u8` por rangos). El reproductor debe soportar HEVC (Stremio de escritorio/móvil/TV; el navegador web depende del códec del sistema).
-- El catálogo de TV sale de `data/channels.json` (1034 canales públicos, orden del portal) y se refresca solo cada 6 h con `v6/getLiveData` del portal (a través del proxy): entran los canales nuevos y salen los que Xuper retira (p. ej. La Granja VIP 2 HD, que ya no existe en el catálogo y daba 404). Los catálogos VOD salen de la pestaña Películas/Series del portal (listado «All» y filas por género/búsqueda).
+- El catálogo de TV sale de `data/channels.json` (1034 canales públicos, orden del portal) y se refresca solo cada 6 h con `v6/getLiveData` del portal (a través del proxy): entran los canales nuevos y salen los que Xuper retira (p. ej. La Granja VIP 2 HD, que ya no existe en el catálogo y daba 404).
+- Los canales se agrupan por categoría con reglas de nombre (`backend/channel-categories.mjs`, el portal no trae géneros de TV en vivo): además del catálogo «TV en vivo» completo (con filtro `genre=`), cada categoría tiene su propio catálogo para explorar sin recorrer los 1034 canales. Dentro de cada categoría se ordenan por nombre.
+- El firmador de vivo (`xuper-proxy/live-stream.js`) arma su propia ventana deslizante de 12 segmentos (~60 s) con `MEDIA-SEQUENCE` correlativo (+1 por segmento). El CDN del portal solo publica 6 segmentos (~30 s, igual que el buffer de Roku) y en ECDF el portal salta la secuencia (+2140), lo que hacía que el reproductor vaciara el buffer y quedara 20–30 s en negro; el CDN conserva los segmentos varios minutos, así que el proxy los sigue sirviendo aunque ya salgan del manifiesto del portal. Los catálogos VOD salen de la pestaña Películas/Series del portal (listado «All» y filas por género/búsqueda).
 - El ZIP original de Xuper pedía permanecer privado; ahora el proxy y los catálogos de respaldo viven en el repo (`xuper-proxy/`, `tools/region-dumped/`), sin tokens ni licencias guardadas.
 
 ## Desarrollo

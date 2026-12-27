@@ -211,6 +211,7 @@ y el mismo sobre 3DES que `cdn-refresh.js`, sin emulador:
   de peticiones concurrentes y respaldo a la última licencia o a la del
   catálogo si el portal rechaza el canal. `local-portal` v4/v5 devuelve esa
   señal y cae a la captura estática si todo falla.
+- Playlist propia con ventana deslizante (`live-stream.js`): el manifiesto del portal trae solo 6 segmentos (~30 s) y en ECDF salta `MEDIA-SEQUENCE` (+2140) y a veces retrocede; el firmador guarda los ultimos 12 segmentos vistos (`LIVE_WINDOW_SEGMENTS`), numera cada uno con +1 correlativo y sirve la playlist desde su propia ventana. El CDN conserva los segmentos varios minutos, de modo que los que ya salieron del manifiesto siguen respondiendo. Las sesiones con `EXT-X-KEY/MAP/BYTERANGE/DISCONTINUITY/I-FRAMES-ONLY` usan el camino anterior (playlist reescrita con secuencia continua).
 - Privacidad: tokens, licencias y `playCode` viven solo en memoria; los logs
   registran recuentos, milisegundos y fecha de caducidad, nunca su contenido;
   `status()` tampoco expone secretos. `XUPER_PROXY_LIVE_REFRESH=false` vuelve a

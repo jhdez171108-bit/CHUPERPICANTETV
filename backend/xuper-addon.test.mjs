@@ -140,6 +140,35 @@ test('addon Xuper: base URL segun el Host (red local http, tunel https)', async 
   });
 });
 
+test('addon Xuper: XUPER_HIDE_CHANNELS oculta canales del catálogo', async t => {
+  const fake = createFakeXuper();
+  await new Promise(resolve => fake.server.listen(0, '127.0.0.1', resolve));
+  const fakeUrl = `http://127.0.0.1:${fake.server.address().port}`;
+  const port = await freePort();
+  const entry = fileURLToPath(new URL('./xuper-addon.mjs', import.meta.url));
+  const child = spawn(process.execPath, [entry], {
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', XUPER_ADDON_NO_PROXY: '1', XUPER_UPSTREAM_URL: fakeUrl, ADDON_BASE_URL: 'https://addon.example', XUPER_HIDE_CHANNELS: CHANNEL.code },
+    stdio: 'ignore'
+  });
+  t.after(() => { child.kill('SIGTERM'); fake.server.close(); });
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 60; i++) {
+    try { if ((await fetch(base + '/health')).ok) { ready = true; break; } } catch { /* aún arrancando */ }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(ready, true, 'el addon debe arrancar');
+  const health = await (await fetch(base + '/health')).json();
+  assert.equal(health.channelCount, 1033);
+  const search = await (await fetch(base + '/catalog/tv/chuperpicantetv_live/search=ECDF.json')).json();
+  // queda ECDF FHD, pero no el canal oculto
+  assert.ok(search.metas.every(meta => meta.id !== CHANNEL.id));
+  const sports = await (await fetch(base + '/catalog/tv/chuperpicantetv_live_deportes.json')).json();
+  assert.ok(sports.metas.length > 0);
+  assert.ok(sports.metas.every(meta => meta.id !== CHANNEL.id));
+});
+
 test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y series', async t => {
   const fake = createFakeXuper();
   await new Promise(resolve => fake.server.listen(0, '127.0.0.1', resolve));
@@ -175,7 +204,29 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     assert.deepEqual(manifest.types, ['tv', 'movie', 'series']);
     assert.deepEqual(manifest.idPrefixes, ['chuperpicante_', 'chupervod_']);
     assert.deepEqual(manifest.resources, ['catalog', 'meta', 'stream']);
-    assert.deepEqual(manifest.catalogs.map(c => c.id), ['chuperpicantetv_live', 'chuperpicantetv_peliculas', 'chuperpicantetv_series']);
+    assert.deepEqual(manifest.catalogs.map(c => c.id), [
+      'chuperpicantetv_live',
+      'chuperpicantetv_live_deportes',
+      'chuperpicantetv_live_noticias',
+      'chuperpicantetv_live_peliculas',
+      'chuperpicantetv_live_series',
+      'chuperpicantetv_live_infantil',
+      'chuperpicantetv_live_documentales',
+      'chuperpicantetv_live_musica',
+      'chuperpicantetv_live_24_7',
+      'chuperpicantetv_live_religion',
+      'chuperpicantetv_live_abiertos',
+      'chuperpicantetv_live_otros',
+      'chuperpicantetv_peliculas',
+      'chuperpicantetv_series'
+    ]);
+    const liveCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_live');
+    const liveGenreExtra = liveCatalog.extra.find(e => e.name === 'genre');
+    assert.equal(liveGenreExtra.options.length, 11);
+    assert.ok(liveGenreExtra.options.includes('Deportes'));
+    const sportsCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_live_deportes');
+    assert.equal(sportsCatalog.type, 'tv');
+    assert.match(sportsCatalog.name, /Deportes$/);
     const movieCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_peliculas');
     const genreExtra = movieCatalog.extra.find(e => e.name === 'genre');
     assert.deepEqual(genreExtra.options, ['HBO Movie']);
@@ -189,6 +240,27 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     const search = await get('/catalog/tv/chuperpicantetv_live/search=' + encodeURIComponent('A&E').replace('&', '%26') + '.json');
     assert.ok(search.json.metas.length > 0);
     assert.ok(search.json.metas.every(meta => meta.name.toLowerCase().includes('a&e')));
+  });
+
+  await t.test('catálogo TV por categorías (catálogo propio y filtro genre)', async () => {
+    const sports = await get('/catalog/tv/chuperpicantetv_live_deportes.json');
+    assert.equal(sports.status, 200);
+    assert.ok(sports.json.metas.length > 0);
+    assert.ok(sports.json.metas.every(meta => meta.genres[0] === 'Deportes'));
+    assert.ok(sports.json.metas.some(meta => meta.id === CHANNEL.id), 'ECDF debe estar en Deportes');
+    const names = sports.json.metas.map(meta => meta.name);
+    assert.deepEqual(names, [...names].sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' })));
+
+    const filtered = await get('/catalog/tv/chuperpicantetv_live/genre=' + encodeURIComponent('Deportes') + '.json');
+    assert.equal(filtered.status, 200);
+    assert.deepEqual(filtered.json.metas.map(meta => meta.id), sports.json.metas.map(meta => meta.id));
+
+    const kids = await get('/catalog/tv/chuperpicantetv_live_infantil/search=' + encodeURIComponent('disney') + '.json');
+    assert.equal(kids.status, 200);
+    assert.ok(kids.json.metas.length > 0);
+    assert.ok(kids.json.metas.every(meta => meta.name.toLowerCase().includes('disney') && meta.genres[0] === 'Infantil'));
+
+    assert.equal((await get('/catalog/tv/chuperpicantetv_live_inexistente.json')).status, 404);
   });
 
   await t.test('stream TV en vivo: señal, CDN y firmador', async () => {

@@ -30,6 +30,7 @@ var SIGN_HEADERS_LIMIT = 4;      // CDNs máximo guardadas por sesión
 var OPEN_BODY_LIMIT = 16 * 1024; // 16 KiB: el contexto cabe de sobra
 var UPSTREAM_TIMEOUT_MS = 12000; // segmento
 var PLAYLIST_TIMEOUT_MS = 6000;  // playlist: si el CDN no contesta, se pasa al siguiente
+var LIVE_WINDOW_SEGMENTS = 12;   // ventana propia (el portal manda solo 6 = ~30 s)
 var MAX_REDIRECTS = 2;
 
 function clampNumber(value, min, max, fallback) {
@@ -189,6 +190,8 @@ function createLiveStreamManager(options) {
             preferredCdn: -1,
             seqOffsets: Object.create(null),
             lastSequence: -1,
+            window: [],
+            nextSeq: null,
             expiresAt: Date.now() + ttl * 1000
         });
         logger('[live-stream] apertura canal=' + (channelCode ? 'presente' : 'sin') +
@@ -315,14 +318,7 @@ function createLiveStreamManager(options) {
                     }
                     var slot = session.cdns.indexOf(cdn);
                     if (slot >= 0) session.preferredCdn = slot;
-                    var rawSeq = parseMediaSequence(playlist);
-                    if (rawSeq !== null && slot >= 0) {
-                        var virtualSeq = continuousSequence(session, slot, rawSeq);
-                        if (virtualSeq !== rawSeq) {
-                            playlist = playlist.replace(/(#EXT-X-MEDIA-SEQUENCE:\s*)\d+/i, '$1' + virtualSeq);
-                        }
-                    }
-                    var body = rewritePlaylist(sid, session, targetUrl, playlist);
+                    var body = buildLivePlaylist(sid, session, targetUrl, playlist, slot);
                     res.writeHead(200, {
                         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
                         'Content-Length': String(Buffer.byteLength(body, 'utf8')),
@@ -343,6 +339,98 @@ function createLiveStreamManager(options) {
         }
 
         attempt();
+    }
+
+    function segmentKey(url) {
+        var raw = String(url || '').split('#')[0];
+        var q = raw.indexOf('?');
+        var path = q >= 0 ? raw.slice(0, q) : raw;
+        var name = path.slice(path.lastIndexOf('/') + 1) || path;
+        return q >= 0 ? name + raw.slice(q) : name;
+    }
+
+    function approveHost(session, url) {
+        var host = liveSign.authorityOf(url);
+        if (!host) return;
+        var normalized = liveSign.normalizeAuthority(host);
+        if (session.allowedHosts[normalized] !== true) {
+            session.allowedHosts[normalized] = true;
+            logger('[live-stream] clase de host nueva aprobada en la lista de reproducción de la sesión');
+        }
+    }
+
+    function parseUpstreamSegments(playlistUrl, playlist) {
+        var lines = String(playlist || '').split('\n');
+        var out = [];
+        var duration = null;
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].replace(/\r$/, '').trim();
+            if (line === '') continue;
+            var ext = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(line);
+            if (ext) { duration = parseFloat(ext[1]); continue; }
+            if (line.charAt(0) === '#') continue;
+            var absolute = absoluteUrl(line, playlistUrl);
+            if (!absolute) { duration = null; continue; }
+            out.push({ url: absolute, key: segmentKey(absolute), duration: duration !== null && isFinite(duration) && duration > 0 ? duration : 0 });
+            duration = null;
+        }
+        return out;
+    }
+
+    /**
+     * Playlist propia con ventana deslizante. El manifiesto del portal trae
+     * solo 6 segmentos (~30 s: igual que el buffer de Roku, asi que el
+     * siguiente segmento caduca antes de pedirlo) y numera la secuencia de
+     * forma erratica (saltos de +2139 y retrocesos). Aqui se guardan los
+     * ultimos LIVE_WINDOW_SEGMENTS segmentos vistos y cada uno nuevo recibe un
+     * numero correlativo estable (+1), como cualquier HLS en vivo normal.
+     */
+    function buildLivePlaylist(sid, session, playlistUrl, playlist, slot) {
+        if (/^#EXT-X-(?:KEY|MAP|BYTERANGE|DISCONTINUITY|I-FRAMES-ONLY)/mi.test(playlist)) {
+            var fallback = playlist;
+            var rawSeq = parseMediaSequence(fallback);
+            if (rawSeq !== null && slot >= 0) {
+                var mapped = continuousSequence(session, slot, rawSeq);
+                if (mapped !== rawSeq) fallback = fallback.replace(/(#EXT-X-MEDIA-SEQUENCE:\s*)\d+/i, '$1' + mapped);
+            }
+            return rewritePlaylist(sid, session, playlistUrl, fallback);
+        }
+        var parsed = parseUpstreamSegments(playlistUrl, playlist);
+        if (!parsed.length) return rewritePlaylist(sid, session, playlistUrl, playlist);
+        if (session.nextSeq === null) {
+            var firstSeq = parseMediaSequence(playlist);
+            session.nextSeq = firstSeq === null ? 0 : firstSeq;
+        }
+        var window = session.window;
+        for (var i = 0; i < parsed.length; i++) {
+            var seg = parsed[i];
+            var seen = false;
+            for (var w = 0; w < window.length; w++) {
+                if (window[w].key === seg.key) { seen = true; break; }
+            }
+            if (seen) continue;
+            window.push({
+                key: seg.key,
+                url: seg.url,
+                duration: seg.duration || (window.length ? window[window.length - 1].duration : 5),
+                seq: session.nextSeq++
+            });
+        }
+        while (window.length > LIVE_WINDOW_SEGMENTS) window.shift();
+        if (!window.length) return rewritePlaylist(sid, session, playlistUrl, playlist);
+        var maxDuration = 0;
+        for (var d = 0; d < window.length; d++) {
+            if (window[d].duration > maxDuration) maxDuration = window[d].duration;
+        }
+        var upstreamTarget = Number((/#EXT-X-TARGETDURATION:\s*(\d+)/i.exec(playlist) || [])[1] || 0);
+        var target = Math.max(1, Math.round(maxDuration), upstreamTarget);
+        var out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-MEDIA-SEQUENCE:' + window[0].seq, '#EXT-X-TARGETDURATION:' + target];
+        for (var j = 0; j < window.length; j++) {
+            approveHost(session, window[j].url);
+            out.push('#EXTINF:' + window[j].duration.toFixed(3) + ', no desc');
+            out.push('/xuper/live/' + sid + '/s/' + base64UrlEncode(window[j].url));
+        }
+        return out.join('\n') + '\n';
     }
 
     function parseMediaSequence(text) {
