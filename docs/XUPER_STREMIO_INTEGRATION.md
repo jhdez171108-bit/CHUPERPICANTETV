@@ -41,7 +41,7 @@ Stremio ──HTTPS──► addon (backend/xuper-addon.mjs, :8787)
 3. `POST /api/portalCore/v14/getSlbInfo {liveCodeList:["masnew_live"]}` → CDN `tag:"vod"` con auth `tag:"free"` y `sign_type=cfl`.
 4. Copias `{main_addr|spared_addr}/vod/{contentId}_media.{ext}` → `POST /xuper/vod/openstream`.
    - Primero copia directa (`hls:false`); si el borde solo tiene TS/H.265 responde 422 y se reintenta con `hls:true`.
-   - Resultado: `.../xuper/vod/<sid>/index.m3u8` (TS troceado por `#EXT-X-BYTERANGE`, el reproductor pide rangos) o `.../xuper/vod/<sid>/s/<copia>` (mp4 progresivo con `Range`).
+   - Resultado: `.../xuper/vod/<sid>/index.m3u8` (HLS clásico: playlist VERSION 3 con segmentos `.ts` individuales `seg/<n>.ts` alineados a paquetes de 188 bytes, apto para Roku/Tavo TV y cualquier reproductor nativo), `.../xuper/vod/<sid>/range.m3u8` (TS troceado por `#EXT-X-BYTERANGE`, para hls.js) o `.../xuper/vod/<sid>/s/<copia>` (mp4 progresivo con `Range`).
 5. En series: `seriesContentId` es la temporada y `contentId` es el episodio. La ficha de temporada se pide con `v4/getItemData type:"0"` y sus episodios salen en `simpleProgramList[]`; las temporadas hermanas en `sameSeasonSeriesList[]`.
 
 ### Catálogos y metadatos

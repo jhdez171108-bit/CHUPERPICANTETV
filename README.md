@@ -83,7 +83,7 @@ Xuper decide el perfil según la IP que lo consulta: desde Latinoamérica (Perú
 - `GET /catalog/series/chuperpicantetv_series.json` (+ `genre=`, `search=`, `skip=`)
 - `GET /meta/{tv|movie|series}/<id>.json`
 - `GET /stream/{tv|movie|series}/<id>.json`
-- `GET /xuper/image?url=<póster>&w=&h=` (portadas), `GET /xuper/live/<sid>/playlist.m3u8`, `GET /xuper/vod/<sid>/index.m3u8`, `GET /xuper/vod/<sid>/s/<copia>`
+- `GET /xuper/image?url=<póster>&w=&h=` (portadas), `GET /xuper/live/<sid>/playlist.m3u8`, `GET /xuper/vod/<sid>/index.m3u8` (HLS clásico: segmentos `seg/<n>.ts`), `GET /xuper/vod/<sid>/range.m3u8` (HLS por rangos, `#EXT-X-BYTERANGE`), `GET /xuper/vod/<sid>/seg/<n>.ts`, `GET /xuper/vod/<sid>/s/<copia>`
 - `GET /health`
 
 Identificadores: `chuperpicante_<code>` (canales), `chupervod_m_<contentId>` (películas), `chupervod_s_<contentId>` y `chupervod_s_<contentId>:<temporada>:<episodio>` (series).

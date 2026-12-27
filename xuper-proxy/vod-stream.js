@@ -9,8 +9,9 @@
  *
  *   POST /xuper/vod/openstream                       → { url, seconds, kind }
  *   GET  /xuper/vod/{sid}/s/{url en base64url}       → bytes con cabeceras
- *   GET  /xuper/vod/{sid}/index.m3u8                 → playlist HLS por rangos
- *                                                       (copias ts + hls.js)
+ *   GET  /xuper/vod/{sid}/index.m3u8                 → playlist HLS clásica: segmentos .ts individuales
+ *   GET  /xuper/vod/{sid}/range.m3u8                 → playlist HLS por rangos (hls.js)
+ *   GET  /xuper/vod/{sid}/seg/{n}.ts                 → segmento TS recortado del CDN con Range fijo
  *
  * La app calcula las copias (contrato del cliente de referencia: pistas
  * ordenadas h264/mp4; cada CDN su auth; main_addr/spared_addr), las entrega
@@ -42,11 +43,19 @@ var VARIANT_PROBE_TIMEOUT_MS = 5000;
 // se mide UNA vez con un `Range: bytes=0-1` (Content-Range del 206) y la
 // playlist se cachea en la sesión.
 var HLS_CHUNK_MIN_BYTES = 4 * 1024 * 1024;
+// Paquete MPEG-TS: los trozos se alinean a este múltiplo para que cada
+// segmento empiece en un byte de sincronía 0x47.
+var TS_PACKET_BYTES = 188;
 var HLS_CHUNK_TARGET = 4000;          // techo de trozos: sube el trozo, no la playlist
 // Duración de un título sin dato del portal: estimación por bitrate de una
 // señal H.265 IPTV media. Sólo afecta al mapeo del seek (EXTINF), no a los
 // bytes servidos.
-var TS_ESTIMATED_BITRATE_BPS = 3750000;
+var TS_ESTIMATED_BITRATE_BPS = 1000000;
+// Duración real cuando el portal no la da: se leen los PTS del propio
+// MPEG-TS (primer MiB y último MiB; reloj de 90 kHz, vuelta a 2^33 ticks).
+var TS_PTS_HZ = 90000;
+var TS_PTS_WRAP = 8589934592;
+var TS_DURATION_PROBE_BYTES = 1024 * 1024;
 
 // Literales de cabecera CDN para VOD (el User-Agent del media, no el okhttp
 // del portal, como demuestra el cliente de referencia; el App/App-Version
@@ -120,9 +129,14 @@ function createVodStreamManager(options) {
             serveCopy(route[1], route[2], req, res);
             return true;
         }
-        var playlist = /^\/xuper\/vod\/([0-9a-f]{24})\/index\.m3u8$/.exec(url);
-        if (playlist && req.method === 'GET') {
-            servePlaylist(playlist[1], res);
+        var segment = /^\/xuper\/vod\/([0-9a-f]{24})\/seg\/(\d+)\.ts$/.exec(url);
+        if (segment && (req.method === 'GET' || req.method === 'HEAD')) {
+            serveSegment(segment[1], Number(segment[2]), req, res);
+            return true;
+        }
+        var playlist = /^\/xuper\/vod\/([0-9a-f]{24})\/(index|range)\.m3u8$/.exec(url);
+        if (playlist && (req.method === 'GET' || req.method === 'HEAD')) {
+            servePlaylist(playlist[1], req, res, playlist[2]);
             return true;
         }
         return false;
@@ -347,8 +361,14 @@ function createVodStreamManager(options) {
             expiresAt: Date.now() + ttl * 1000,
             // Duración real del título si el front la conoce (mapeo del seek
             // en la playlist); 0 ⇒ estimación por bitrate al generarla.
-            durationSeconds: clampNumber(body.durationSeconds, 30, 43200, 0) || 0,
-            playlist: null
+            durationSeconds: Number(body.durationSeconds) > 0 ? clampNumber(body.durationSeconds, 1, 43200, 0) : 0,
+            // Plan de troceado (tamaño total y trozo alineado a paquetes TS) y
+            // playlists ya generadas por modo: `index.m3u8` clásica (segmentos
+            // .ts individuales) y `range.m3u8` por rangos para hls.js.
+            plan: null,
+            planPending: false,
+            planWaiters: [],
+            playlists: Object.create(null)
         };
         var streamPath = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(copies[0].url);
         var kind = 'direct';
@@ -402,7 +422,7 @@ function createVodStreamManager(options) {
 
     // ---- GET /index.m3u8 ------------------------------------------------------------
 
-    function servePlaylist(sid, res) {
+    function servePlaylist(sid, req, res, mode) {
         var session = getSession(sid);
         if (!session) {
             respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
@@ -413,25 +433,308 @@ function createVodStreamManager(options) {
             respondError(res, 422, 'la sesión no es de copias TS; reproduce la ruta directa');
             return;
         }
-        if (session.playlist) {
-            respondPlaylist(res, session.playlist);
+        var kind = mode === 'range' ? 'range' : 'segments';
+        if (session.playlists[kind]) {
+            respondPlaylist(res, session.playlists[kind], req);
             return;
         }
-        probeCopySize(sid, primary, 0, function (error, size) {
+        ensurePlan(sid, function (error, plan) {
             var current = getSession(sid);
             if (!current) {
                 respondError(res, 404, 'sesión finalizada durante la preparación de la playlist');
                 return;
             }
-            if (error || !(size > 0)) {
+            if (error || !plan || !(plan.size > 0)) {
                 respondError(res, 502, 'no se pudo medir la copia en el CDN: ' +
                     (error && error.message ? error.message : 'sin tamaño declarado'));
                 return;
             }
-            var text = buildHlsPlaylist(sid, current, size);
-            current.playlist = text;
-            logger('[vod-stream] playlist hls bytes=' + size + ' dur=' + current.durationSeconds + 's');
-            respondPlaylist(res, text);
+            var text = kind === 'range'
+                ? buildRangePlaylist(sid, current, plan)
+                : buildSegmentPlaylist(sid, plan);
+            current.playlists[kind] = text;
+            logger('[vod-stream] playlist hls modo=' + kind + ' bytes=' + plan.size +
+                ' dur=' + plan.duration + 's trozos=' + plan.count);
+            respondPlaylist(res, text, req);
+        });
+    }
+
+    // Plan de troceado único por sesión: mide el tamaño total una vez y elige
+    // un trozo de al menos HLS_CHUNK_MIN_BYTES alineado a paquetes MPEG-TS de
+    // 188 bytes (cada segmento empieza en un byte de sincronía 0x47; un corte a
+    // mitad de paquete rompe decodificadores estrictos como el de Roku/Tavo TV).
+    function ensurePlan(sid, done) {
+        var session = getSession(sid);
+        if (!session) {
+            done(new Error('sesión finalizada'));
+            return;
+        }
+        if (session.plan) {
+            done(null, session.plan);
+            return;
+        }
+        session.planWaiters.push(done);
+        if (session.planPending) return;
+        session.planPending = true;
+        function settle(error, plan) {
+            var waiters = session.planWaiters || [];
+            session.planWaiters = [];
+            session.planPending = false;
+            if (error || !plan) {
+                var reason = error || new Error('el CDN no declara tamaño');
+                for (var i = 0; i < waiters.length; i++) waiters[i](reason);
+                return;
+            }
+            if (!session.plan) session.plan = plan;
+            for (var j = 0; j < waiters.length; j++) waiters[j](null, session.plan);
+        }
+        probeCopySize(sid, session.copies[0], 0, function (error, size) {
+            if (error || !(size > 0)) {
+                settle(error, null);
+                return;
+            }
+            if (session.durationSeconds > 0) {
+                settle(null, buildPlan(session, size, session.durationSeconds));
+                return;
+            }
+            measurePtsDuration(sid, session.copies[0], size, function (measured) {
+                var current = getSession(sid) || session;
+                current.ptsDuration = measured > 0 ? measured : 0;
+                settle(null, buildPlan(current, size, current.ptsDuration));
+            });
+        });
+    }
+
+    function buildPlan(session, size, measuredDuration) {
+        var raw = Math.max(HLS_CHUNK_MIN_BYTES, Math.ceil(size / HLS_CHUNK_TARGET));
+        var chunkBytes = Math.ceil(raw / TS_PACKET_BYTES) * TS_PACKET_BYTES;
+        var count = Math.max(1, Math.ceil(size / chunkBytes));
+        var duration = measuredDuration > 0
+            ? measuredDuration
+            : (session.durationSeconds > 0
+                ? session.durationSeconds
+                : Math.max(30, Math.round(size * 8 / TS_ESTIMATED_BITRATE_BPS)));
+        var perChunk = duration / count;
+        return {
+            size: size,
+            chunkBytes: chunkBytes,
+            count: count,
+            duration: duration,
+            perChunk: perChunk,
+            target: Math.max(1, Math.ceil(perChunk))
+        };
+    }
+
+    // Lista los PTS (90 kHz) de cada unidad PES de un trozo de MPEG-TS. El
+    // trozo puede empezar a mitad de paquete (cola del archivo): se localiza
+    // la sincronía buscando tres bytes 0x47 seguidos a 188 de distancia.
+    function tsPtsList(buf) {
+        var out = [];
+        var sync = -1;
+        for (var i = 0; i < TS_PACKET_BYTES && i + 3 * TS_PACKET_BYTES <= buf.length; i++) {
+            if (buf[i] === 0x47 && buf[i + TS_PACKET_BYTES] === 0x47 &&
+                buf[i + 2 * TS_PACKET_BYTES] === 0x47) {
+                sync = i;
+                break;
+            }
+        }
+        if (sync < 0) return out;
+        for (var p = sync; p + TS_PACKET_BYTES <= buf.length; p += TS_PACKET_BYTES) {
+            if (buf[p] !== 0x47) continue;
+            if (!(buf[p + 1] & 0x40)) continue;              // sólo inicio de PES
+            var afc = (buf[p + 3] >> 4) & 3;
+            if (afc === 2) continue;                         // sin payload
+            var off = p + 4;
+            if (afc === 3) off += 1 + buf[p + 4];            // campo de adaptación
+            if (off + 14 > p + TS_PACKET_BYTES) continue;
+            if (buf[off] !== 0 || buf[off + 1] !== 0 || buf[off + 2] !== 1) continue;
+            if (!(buf[off + 7] & 0x80)) continue;            // PTS presente
+            var b = buf.subarray(off + 9, off + 14);
+            out.push(((b[0] & 0x0e) << 29) | (b[1] << 22) | ((b[2] & 0xfe) << 14) |
+                (b[3] << 7) | ((b[4] & 0xfe) >> 1));
+        }
+        return out;
+    }
+
+    // Duración real del título: PTS más antiguo del primer MiB y PTS más
+    // nuevo del último MiB. Cualquier fallo devuelve 0 (se estima).
+    function measurePtsDuration(sid, copy, size, done) {
+        var span = Math.min(TS_DURATION_PROBE_BYTES, size);
+        fetchCopySlice(sid, copy, 0, span - 1, span, 0, function (headError, head) {
+            if (headError || !head || !head.length) { done(0); return; }
+            var tailStart = Math.max(0, size - span);
+            fetchCopySlice(sid, copy, tailStart, size - 1, span, 0, function (tailError, tail) {
+                if (tailError || !tail || !tail.length) { done(0); return; }
+                var first = tsPtsList(head);
+                var last = tsPtsList(tail);
+                if (!first.length || !last.length) { done(0); return; }
+                var startPts = first[0];
+                for (var i = 1; i < first.length; i++) if (first[i] < startPts) startPts = first[i];
+                var endPts = last[0];
+                for (var j = 1; j < last.length; j++) if (last[j] > endPts) endPts = last[j];
+                var ticks = ((endPts - startPts) % TS_PTS_WRAP + TS_PTS_WRAP) % TS_PTS_WRAP;
+                var seconds = Math.round(ticks / TS_PTS_HZ);
+                done(seconds >= 60 && seconds <= 43200 ? seconds : 0);
+            });
+        });
+    }
+
+    // Descarga un tramo pequeño de la copia con Range fijo y sus cabeceras;
+    // sigue los mismos redirects aprobados que probeCopySize y corta a maxBytes.
+    function fetchCopySlice(sid, copy, start, end, maxBytes, depth, done) {
+        var settled = false;
+        function finish(error, data) {
+            if (settled) return;
+            settled = true;
+            try { request.destroy(); } catch (_e) { /* socket ya cerrado */ }
+            done(error, data);
+        }
+        if (depth > MAX_REDIRECTS) {
+            done(new Error('demasiados redirect'));
+            return;
+        }
+        var parsed;
+        try {
+            parsed = new URL(copy.url);
+        } catch (e) {
+            done(new Error('URL de copia no válida'));
+            return;
+        }
+        var headers = copyHeaders(copy);
+        headers.Range = 'bytes=' + start + '-' + end;
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: UPSTREAM_TIMEOUT_MS
+        }, function (upstream) {
+            var status = Number(upstream.statusCode) || 0;
+            var location = upstream.headers.location;
+            if (String(status).charAt(0) === '3' && location) {
+                upstream.resume();
+                var absolute;
+                try { absolute = new URL(location, copy.url).toString(); } catch (e) { absolute = ''; }
+                var nextHost = liveSign.normalizeAuthority(liveSign.authorityOf(absolute));
+                var session = getSession(sid);
+                if (!absolute || !nextHost || !session ||
+                    (session.allowedHosts[nextHost] !== true && !sessionFindCopy(session, absolute))) {
+                    finish(new Error('redirect fuera de la sesión'));
+                    return;
+                }
+                session.allowedHosts[nextHost] = true;
+                fetchCopySlice(sid, { url: absolute, auth: copy.auth, license: copy.license, ext: copy.ext },
+                    start, end, maxBytes, depth + 1, done);
+                return;
+            }
+            if (status !== 200 && status !== 206) {
+                upstream.resume();
+                finish(new Error('respuesta ' + status));
+                return;
+            }
+            var chunks = [];
+            var total = 0;
+            upstream.on('data', function (chunk) {
+                if (settled) return;
+                var room = maxBytes - total;
+                if (room <= 0) {
+                    finish(null, Buffer.concat(chunks));
+                    return;
+                }
+                var piece = chunk.length > room ? chunk.slice(0, room) : chunk;
+                chunks.push(piece);
+                total += piece.length;
+                if (total >= maxBytes) finish(null, Buffer.concat(chunks));
+            });
+            upstream.on('end', function () { finish(null, Buffer.concat(chunks)); });
+            upstream.on('error', function (error) { finish(error); });
+        });
+        request.on('timeout', function () {
+            finish(new Error('tiempo agotado midiendo la copia'));
+        });
+        request.on('error', function (error) {
+            finish(error);
+        });
+        request.end();
+    }
+
+    // Playlist HLS clásica (VERSION 3, sin BYTERANGE): cada EXTINF apunta a un
+    // segmento .ts propio que el servidor recorta del CDN con un Range fijo.
+    // Es la forma que entienden todos los reproductores nativos (Roku/Tavo TV,
+    // Apple, Android, ExoPlayer, hls.js).
+    function buildSegmentPlaylist(sid, plan) {
+        var lines = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:' + plan.target,
+            '#EXT-X-MEDIA-SEQUENCE:0',
+            '#EXT-X-PLAYLIST-TYPE:VOD'
+        ];
+        for (var i = 0; i < plan.count; i++) {
+            lines.push('#EXTINF:' + plan.perChunk.toFixed(3) + ',');
+            lines.push('/xuper/vod/' + sid + '/seg/' + i + '.ts');
+        }
+        lines.push('#EXT-X-ENDLIST');
+        return lines.join('\n') + '\n';
+    }
+
+    // Playlist por rangos (hls.js): todos los EXTINF apuntan a la MISMA copia
+    // con `#EXT-X-BYTERANGE`.
+    function buildRangePlaylist(sid, session, plan) {
+        var primary = session.copies[0];
+        var segment = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(primary.url);
+        var lines = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:4',
+            '#EXT-X-TARGETDURATION:' + plan.target,
+            '#EXT-X-MEDIA-SEQUENCE:0',
+            '#EXT-X-PLAYLIST-TYPE:VOD'
+        ];
+        for (var i = 0; i < plan.count; i++) {
+            var offset = i * plan.chunkBytes;
+            var length = Math.min(plan.chunkBytes, plan.size - offset);
+            lines.push('#EXTINF:' + plan.perChunk.toFixed(3) + ',');
+            lines.push('#EXT-X-BYTERANGE:' + length + '@' + offset);
+            lines.push(segment);
+        }
+        lines.push('#EXT-X-ENDLIST');
+        return lines.join('\n') + '\n';
+    }
+
+    // ---- GET /seg/{n}.ts -------------------------------------------------------------
+
+    // Segmento individual: el mismo trozo que usaba BYTERANGE, pero pedido al
+    // CDN con un Range fijo calculado aquí y entregado como archivo completo
+    // (200 + Content-Length) para reproductores que no mandan Range.
+    function serveSegment(sid, index, req, res) {
+        var session = getSession(sid);
+        if (!session) {
+            respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
+            return;
+        }
+        var primary = session.copies[0];
+        if (!primary || primary.ext !== 'ts') {
+            respondError(res, 422, 'la sesión no es de copias TS; reproduce la ruta directa');
+            return;
+        }
+        ensurePlan(sid, function (error, plan) {
+            if (error || !plan) {
+                respondError(res, 502, 'no se pudo medir la copia en el CDN: ' +
+                    (error && error.message ? error.message : 'sin tamaño declarado'));
+                return;
+            }
+            if (!(index >= 0) || index >= plan.count) {
+                respondError(res, 404, 'segmento fuera de la playlist');
+                return;
+            }
+            var offset = index * plan.chunkBytes;
+            var length = Math.min(plan.chunkBytes, plan.size - offset);
+            fetchUpstream(sid, req, res, primary.url, 0, {
+                range: 'bytes=' + offset + '-' + (offset + length - 1),
+                skip: offset,
+                limit: length,
+                contentType: 'video/mp2t',
+                normalize200: true
+            });
         });
     }
 
@@ -499,43 +802,13 @@ function createVodStreamManager(options) {
         request.end();
     }
 
-    // Playlist VOD de UNA copia troceada en rangos virtuales: cada EXTINF
-    // apunta a la MISMA ruta de sesión con `#EXT-X-BYTERANGE`; hls.js pide
-    // cada trozo por Range y el passthrough existente lo reenvía tal cual.
-    function buildHlsPlaylist(sid, session, size) {
-        var primary = session.copies[0];
-        var chunkBytes = Math.max(HLS_CHUNK_MIN_BYTES, Math.ceil(size / HLS_CHUNK_TARGET));
-        var count = Math.max(1, Math.ceil(size / chunkBytes));
-        var duration = session.durationSeconds > 0
-            ? session.durationSeconds
-            : Math.max(30, Math.round(size * 8 / TS_ESTIMATED_BITRATE_BPS));
-        var perChunk = duration / count;
-        var target = Math.max(1, Math.ceil(perChunk));
-        var segment = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(primary.url);
-        var lines = [
-            '#EXTM3U',
-            '#EXT-X-VERSION:4',
-            '#EXT-X-TARGETDURATION:' + target,
-            '#EXT-X-MEDIA-SEQUENCE:0',
-            '#EXT-X-PLAYLIST-TYPE:VOD'
-        ];
-        for (var i = 0; i < count; i++) {
-            var offset = i * chunkBytes;
-            var length = Math.min(chunkBytes, size - offset);
-            lines.push('#EXTINF:' + perChunk.toFixed(3) + ',');
-            lines.push('#EXT-X-BYTERANGE:' + length + '@' + offset);
-            lines.push(segment);
-        }
-        lines.push('#EXT-X-ENDLIST');
-        return lines.join('\n') + '\n';
-    }
-
-    function respondPlaylist(res, text) {
+    function respondPlaylist(res, text, req) {
         res.writeHead(200, {
             'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-            'Cache-Control': 'no-store'
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*'
         });
-        res.end(text);
+        res.end(req && req.method === 'HEAD' ? undefined : text);
     }
 
     function copyHeaders(copy) {
@@ -549,10 +822,45 @@ function createVodStreamManager(options) {
         return headers;
     }
 
+    // El CDN ignoró el Range pedido: se descarta el prefijo `skip` y se cortan
+    // los `limit` bytes del segmento; al completarlos se cierra la copia del CDN.
+    function relayRange(upstream, res, skip, limit) {
+        var seen = 0;
+        var sent = 0;
+        var ended = false;
+        function done() {
+            if (ended) return;
+            ended = true;
+            try { upstream.destroy(); } catch (_e) {}
+            try { res.end(); } catch (_e2) {}
+        }
+        upstream.on('data', function (chunk) {
+            if (ended) return;
+            var start = 0;
+            if (seen < skip) {
+                var drop = Math.min(skip - seen, chunk.length);
+                seen += drop;
+                start = drop;
+            }
+            if (start >= chunk.length) return;
+            var piece = chunk.slice(start, start + Math.max(0, limit - sent));
+            if (piece.length) {
+                sent += piece.length;
+                if (!res.write(piece)) {
+                    upstream.pause();
+                    res.once('drain', function () { if (!ended) upstream.resume(); });
+                }
+            }
+            if (sent >= limit) done();
+        });
+        upstream.on('end', done);
+        upstream.on('error', done);
+    }
+
     // req viaja por si el <video> pide Range (seek/arranque de progressive):
     // el `range` del reproductor se reenvía TAL CUAL al CDN y el 206 +
     // Content-Range del CDN pasan al reproductor sin tocar nada.
-    function fetchUpstream(sid, clientReq, res, targetUrl, depth) {
+    function fetchUpstream(sid, clientReq, res, targetUrl, depth, opts) {
         var session = getSession(sid);
         if (!session) {
             respondError(res, 404, 'sesión finalizada durante la transferencia');
@@ -566,7 +874,8 @@ function createVodStreamManager(options) {
             return;
         }
         var headers = copyHeaders(sessionFindCopy(session, targetUrl) || session.copies[0]);
-        var range = clientReq && (clientReq.headers || {})['range'];
+        var fixedRange = opts && opts.range ? opts.range : '';
+        var range = fixedRange || (clientReq && (clientReq.headers || {})['range']);
         if (range) headers.Range = String(range).trim();
         var transport = parsed.protocol === 'https:' ? https : http;
         var request = transport.request(parsed, {
@@ -584,23 +893,49 @@ function createVodStreamManager(options) {
                     // El CDN mueve el par a su borde (CacheFly): host nuevo de la
                     // MISMA señal, aprobado para esta sesión y con sus cabeceras.
                     session.allowedHosts[nextHost] = true;
-                    fetchUpstream(sid, clientReq, res, absolute, depth + 1);
+                    fetchUpstream(sid, clientReq, res, absolute, depth + 1, opts);
                     return;
                 }
                 respondError(res, 502, 'redirección del CDN fuera de la sesión');
                 return;
             }
             var responseHeaders = {
-                'Content-Type': upstream.headers['content-type'] || 'video/mp4',
+                'Content-Type': (opts && opts.contentType) || upstream.headers['content-type'] || 'video/mp4',
                 'Cache-Control': 'no-store',
                 // El reproductor re-pide con Range si el 200 declara soporte.
-                'Accept-Ranges': upstream.headers['accept-ranges'] || 'bytes'
+                'Accept-Ranges': upstream.headers['accept-ranges'] || 'bytes',
+                'Access-Control-Allow-Origin': '*'
             };
-            // El 206/416 SIN Content-Range rompe al <video>: los campos de
-            // trozo viajan junto al estado del CDN, y los tamaños también.
-            if (upstream.headers['content-range']) responseHeaders['content-range'] = upstream.headers['content-range'];
-            if (upstream.headers['content-length']) responseHeaders['content-length'] = upstream.headers['content-length'];
-            res.writeHead(upstream.statusCode, responseHeaders);
+            var status = Number(upstream.statusCode) || 0;
+            if (opts && opts.normalize200) {
+                // Segmento pedido como archivo completo: el Range fijo es
+                // interno, así que el reproductor recibe 200 y nunca un 206.
+                if (status === 206) {
+                    status = 200;
+                    if (upstream.headers['content-length']) responseHeaders['content-length'] = upstream.headers['content-length'];
+                } else if (status === 200) {
+                    responseHeaders['content-length'] = String(opts.limit);
+                    res.writeHead(200, responseHeaders);
+                    if (clientReq && clientReq.method === 'HEAD') {
+                        upstream.destroy();
+                        res.end();
+                        return;
+                    }
+                    relayRange(upstream, res, opts.skip || 0, opts.limit);
+                    return;
+                }
+            } else {
+                // El 206/416 SIN Content-Range rompe al <video>: los campos de
+                // trozo viajan junto al estado del CDN, y los tamaños también.
+                if (upstream.headers['content-range']) responseHeaders['content-range'] = upstream.headers['content-range'];
+                if (upstream.headers['content-length']) responseHeaders['content-length'] = upstream.headers['content-length'];
+            }
+            res.writeHead(status, responseHeaders);
+            if (clientReq && clientReq.method === 'HEAD') {
+                upstream.resume();
+                res.end();
+                return;
+            }
             upstream.on('error', function () { try { res.end(); } catch (_e) {} });
             upstream.pipe(res);
         });
