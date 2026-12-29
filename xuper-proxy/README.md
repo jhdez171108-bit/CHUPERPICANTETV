@@ -49,6 +49,8 @@ en el único origen `http://<host>:8787`.
 | `XUPER_PROXY_LIVE_REFRESH` | `true` | Renueva catálogo y licencias de TV en vivo por software (`v8/active` + `v6/getLiveData` y `v4/startPlayLive` por canal) con caché en memoria. `false` sirve solo la captura local `catalogo-live-clean.json`. |
 | `XUPER_PROXY_IMAGES` | `true` | Activa la ruta de miniaturas de portadas `/xuper/image` (descarga única, recorte/recodificado JPEG y caché memoria+disco). `false` la desactiva y el front usa la URL original del portal. |
 | `XUPER_PROXY_IMAGE_CACHE_DIR` | carpeta temporal del sistema + `xuper-image-cache` | Carpeta de la caché en disco de miniaturas (TTL 7 días, tope 256 MiB, poda al escribir). |
+| `XUPER_PROXY_VOD_DISK_DIR` | `/var/cache/chuper-vod` en Linux (carpeta temporal + `xuper-vod-cache` en otros) | Carpeta de la caché en disco de trozos VOD compartida entre clientes (clave por contentId + tamaño + troceado + índice, nunca por URL firmada). Vacío o `0` la desactiva. |
+| `XUPER_PROXY_VOD_DISK_BYTES` | `8589934592` (8 GiB) | Tope de la caché en disco de trozos VOD; al superarlo se expulsan los trozos menos usados (LRU). |
 | `XUPER_PROXY_IMAGE_MIRRORS` | `cftpbe.39114gi1.com,rsoinrbinevu.sk2udp5ku.com,joqotx.p27i1en9.com` | Hosts espejo del propio portal para reintentar pósters cuyo host original no responde (lista separada por comas; vacío = sin espejos). |
 | `XUPER_PROXY_REQUEST_BODY_LIMIT` | `262144` (256 KiB) | Límite de tamaño del cuerpo entrante. Responde 413 y no toca el upstream. |
 | `XUPER_PROXY_RESPONSE_BODY_LIMIT` | `4194304` (4 MiB) | Límite del cuerpo upstream. Responde 502; nunca reenvía una respuesta truncada. |

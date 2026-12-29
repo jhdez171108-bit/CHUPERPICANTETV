@@ -37,7 +37,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.8';
+const ADDON_VERSION = '2.0.10';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const LIVE_CATEGORY_PREFIX = LIVE_CATALOG_ID + '_';
 const PREFIX_LIVE = 'chuperpicante_';

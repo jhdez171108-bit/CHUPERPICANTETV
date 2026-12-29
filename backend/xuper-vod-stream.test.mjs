@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -12,11 +15,14 @@ const { createVodStreamManager } = require('../xuper-proxy/vod-stream.js');
 const PACKET = 188;
 const CHUNK = Math.ceil((4 * 1024 * 1024) / PACKET) * PACKET;
 const SIZE = CHUNK + PACKET * 1000;
-function buildMedia() {
-  const buf = Buffer.alloc(SIZE);
-  for (let i = 0; i < SIZE; i++) buf[i] = i % 251;
+function buildMediaSized(size) {
+  const buf = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) buf[i] = i % 251;
   buf[0] = 0x47;
   return buf;
+}
+function buildMedia() {
+  return buildMediaSized(SIZE);
 }
 const MEDIA = buildMedia();
 
@@ -51,9 +57,11 @@ function buildPtsMedia(startSec, endSec) {
 
 function startCdn(media) {
   const size = media.length;
+  const hits = { ranges: [] };
   return new Promise(resolve => {
     const server = http.createServer((req, res) => {
       const ignoreRange = req.url.indexOf('IGNORE') >= 0;
+      if (!ignoreRange && req.headers.range) hits.ranges.push(String(req.headers.range));
       const headers = { 'Content-Type': 'video/mp2t', 'Accept-Ranges': 'bytes' };
       const m = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ''));
       if (!ignoreRange && m) {
@@ -70,7 +78,7 @@ function startCdn(media) {
       res.writeHead(200, headers);
       res.end(media);
     });
-    server.listen(0, '127.0.0.1', () => resolve(server));
+    server.listen(0, '127.0.0.1', () => { server.hits = hits; resolve(server); });
   });
 }
 
@@ -206,5 +214,161 @@ test('vod-stream: sesión inexistente responde 404', async () => {
     assert.equal((await fetch(proxyBase + '/xuper/vod/' + 'f'.repeat(24) + '/index.m3u8')).status, 404);
   } finally {
     proxy.close();
+  }
+});
+const waitFor = async (pred, ms) => {
+  const limit = Date.now() + (ms || 2000);
+  while (Date.now() < limit && !pred()) await new Promise(resolve => setTimeout(resolve, 10));
+};
+
+test('vod-stream: al servir la playlist se adelantan los primeros trozos y luego se sirven de cache', async () => {
+  const cdn = await startCdn(MEDIA);
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVod(proxyBase, baseOf(cdn), 'PREF', { durationSeconds: 3600 });
+    const sid = sidOf(opened);
+    await (await fetch(proxyBase + opened.url)).text();
+    // El trozo 0 se pide en 4 rangos de ~1 MiB y el trozo 1 en uno solo.
+    const partSize = Math.ceil(CHUNK / 4);
+    const partRange = i => 'bytes=' + (i * partSize) + '-' + Math.min(CHUNK - 1, i * partSize + partSize - 1);
+    const seg1Range = 'bytes=' + CHUNK + '-' + (SIZE - 1);
+    await waitFor(() => [0, 1, 2, 3].every(i => cdn.hits.ranges.includes(partRange(i))) &&
+      cdn.hits.ranges.includes(seg1Range));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const before = cdn.hits.ranges.length;
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    const body0 = Buffer.from(await seg0.arrayBuffer());
+    assert.equal(body0.length, CHUNK);
+    assert.ok(body0.equals(MEDIA.subarray(0, CHUNK)));
+    const seg1 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/1.ts');
+    assert.equal(seg1.status, 200);
+    assert.ok(Buffer.from(await seg1.arrayBuffer()).equals(MEDIA.subarray(CHUNK)));
+    // El reproductor no repitio ninguna descarga: ya estaban en memoria.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(cdn.hits.ranges.length, before);
+  } finally {
+    proxy.close();
+    cdn.close();
+  }
+});
+
+test('vod-stream: cada trozo grande se pide en rangos paralelos que cubren el tramo exacto', async () => {
+  const cdn = await startCdn(MEDIA);
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVod(proxyBase, baseOf(cdn), 'PARTS', { durationSeconds: 3600 });
+    const sid = sidOf(opened);
+    await (await fetch(proxyBase + opened.url)).text();
+    await waitFor(() => cdn.hits.ranges.length >= 5);
+    const partSize = Math.ceil(CHUNK / 4);
+    const expected = [0, 1, 2, 3].map(i => ({
+      start: i * partSize,
+      end: Math.min(CHUNK - 1, i * partSize + partSize - 1)
+    }));
+    assert.equal(expected[0].start, 0);
+    assert.equal(expected[3].end, CHUNK - 1);
+    for (let i = 1; i < expected.length; i++) assert.equal(expected[i].start, expected[i - 1].end + 1);
+    for (const part of expected) {
+      assert.ok(cdn.hits.ranges.includes('bytes=' + part.start + '-' + part.end),
+        'falta el rango ' + part.start + '-' + part.end);
+    }
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    assert.ok(Buffer.from(await seg0.arrayBuffer()).equals(MEDIA.subarray(0, CHUNK)));
+  } finally {
+    proxy.close();
+    cdn.close();
+  }
+});
+
+test('vod-stream: pedir un trozo adelanta los siguientes', async () => {
+  const media = buildMediaSized(CHUNK * 3 + PACKET * 500);
+  const cdn = await startCdn(media);
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVod(proxyBase, baseOf(cdn), 'NEXT', { durationSeconds: 3600 });
+    const sid = sidOf(opened);
+    await (await fetch(proxyBase + opened.url)).text();
+    await waitFor(() => cdn.hits.ranges.length >= 5);
+    const seg2 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/2.ts');
+    assert.equal(seg2.status, 200);
+    const body = Buffer.from(await seg2.arrayBuffer());
+    assert.equal(body.length, CHUNK);
+    assert.ok(body.equals(media.subarray(CHUNK * 2, CHUNK * 3)));
+    // El trozo 3 se baja por adelantado sin que el reproductor lo pida.
+    await waitFor(() => cdn.hits.ranges.some(r => r.indexOf('bytes=' + CHUNK * 3 + '-') === 0));
+    assert.ok(cdn.hits.ranges.some(r => r.indexOf('bytes=' + CHUNK * 3 + '-') === 0));
+    const seg3 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/3.ts');
+    assert.equal(seg3.status, 200);
+    const tail = Buffer.from(await seg3.arrayBuffer());
+    assert.ok(tail.equals(media.subarray(CHUNK * 3)));
+  } finally {
+    proxy.close();
+    cdn.close();
+  }
+});
+
+test('vod-stream: el trozo en disco lo reutiliza otra sesión sin volver al CDN', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chuper-vod-disk-'));
+  const cdn = await startCdn(MEDIA);
+  const manager = createVodStreamManager({ vodDiskDir: dir, vodDiskMaxBytes: 64 * 1024 * 1024 });
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const first = await openVod(proxyBase, baseOf(cdn), 'DISKSHARE', { durationSeconds: 3600 });
+    const sid1 = sidOf(first);
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid1 + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    assert.ok(Buffer.from(await seg0.arrayBuffer()).equals(MEDIA.subarray(0, CHUNK)));
+    // El adelanto guarda los dos trozos en disco.
+    await waitFor(() => fs.readdirSync(dir).filter(n => n.endsWith('.seg')).length >= 2);
+    assert.ok(fs.readdirSync(dir).filter(n => n.endsWith('.seg')).length >= 2);
+    // Segunda sesión (otro sid, otra copia firmada) sobre el mismo título.
+    const second = await openVod(proxyBase, baseOf(cdn), 'DISKSHARE', { durationSeconds: 3600 });
+    const sid2 = sidOf(second);
+    assert.notEqual(sid1, sid2);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const before = cdn.hits.ranges.length;
+    const again0 = await fetch(proxyBase + '/xuper/vod/' + sid2 + '/seg/0.ts');
+    assert.equal(again0.status, 200);
+    assert.ok(Buffer.from(await again0.arrayBuffer()).equals(MEDIA.subarray(0, CHUNK)));
+    const again1 = await fetch(proxyBase + '/xuper/vod/' + sid2 + '/seg/1.ts');
+    assert.equal(again1.status, 200);
+    assert.ok(Buffer.from(await again1.arrayBuffer()).equals(MEDIA.subarray(CHUNK)));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(cdn.hits.ranges.length, before);
+  } finally {
+    proxy.close();
+    cdn.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vod-stream: la caché en disco respeta el tope y expulsa lo más viejo', async () => {
+  const { createVodDiskCache } = require('../xuper-proxy/vod-disk-cache.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chuper-vod-cap-'));
+  try {
+    const cache = createVodDiskCache({ dir, maxBytes: 10 });
+    cache.put('a.seg', Buffer.alloc(6, 1));
+    await waitFor(() => fs.existsSync(path.join(dir, 'a.seg')));
+    assert.ok(fs.existsSync(path.join(dir, 'a.seg')));
+    cache.put('b.seg', Buffer.alloc(6, 2));
+    await waitFor(() => fs.existsSync(path.join(dir, 'b.seg')));
+    await waitFor(() => !fs.existsSync(path.join(dir, 'a.seg')));
+    assert.ok(!fs.existsSync(path.join(dir, 'a.seg')));
+    assert.equal(cache.stats().bytes, 6);
+    const got = await new Promise(resolve => cache.get('b.seg', (error, buf) => resolve(buf)));
+    assert.equal(got.length, 6);
+    const none = await new Promise(resolve => cache.get('a.seg', (error, buf) => resolve(buf)));
+    assert.equal(none, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

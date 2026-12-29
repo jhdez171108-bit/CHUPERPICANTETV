@@ -18,6 +18,7 @@
 
 var http = require('http');
 var fs = require('fs');
+var os = require('os');
 var path = require('path');
 
 var backendConfig = require('./config');
@@ -272,10 +273,19 @@ var liveStreams = liveStreamModule.createLiveStreamManager({
     }
 });
 
+// Caché en disco de trozos VOD compartida entre clientes: el primer cliente
+// paga la descarga lenta del CDN de Xuper y los siguientes reciben el trozo
+// al instante. Tope XUPER_PROXY_VOD_DISK_BYTES (8 GiB por defecto);
+// XUPER_PROXY_VOD_DISK_DIR vacío o '0' la desactiva.
+var vodDiskDirSetting = process.env.XUPER_PROXY_VOD_DISK_DIR !== undefined
+    ? String(process.env.XUPER_PROXY_VOD_DISK_DIR)
+    : (process.platform === 'linux' ? '/var/cache/chuper-vod' : path.join(os.tmpdir(), 'xuper-vod-cache'));
 var vodStreams = vodStreamModule.createVodStreamManager({
     logger: function (line) {
         process.stdout.write(line + '\n');
-    }
+    },
+    vodDiskDir: vodDiskDirSetting === '0' ? '' : vodDiskDirSetting,
+    vodDiskMaxBytes: Number(process.env.XUPER_PROXY_VOD_DISK_BYTES) || undefined
 });
 
 var server = http.createServer(function (req, res) {

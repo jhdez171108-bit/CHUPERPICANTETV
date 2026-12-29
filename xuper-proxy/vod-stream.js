@@ -23,6 +23,7 @@ var http = require('http');
 var https = require('https');
 var crypto = require('crypto');
 var liveSign = require('./live-sign');
+var vodDiskCacheModule = require('./vod-disk-cache');
 
 var COPIES_LIMIT = 8;             // copias máximo por sesión
 var OPEN_BODY_LIMIT = 16 * 1024;  // 16 KiB
@@ -56,6 +57,17 @@ var TS_ESTIMATED_BITRATE_BPS = 1000000;
 var TS_PTS_HZ = 90000;
 var TS_PTS_WRAP = 8589934592;
 var TS_DURATION_PROBE_BYTES = 1024 * 1024;
+// Adelanto y caché de segmentos del VOD: cada trozo pesa ~4 MiB y el CDN de
+// Xuper puede tardar decenas de segundos en entregarlo. El proxy baja los
+// trozos siguientes mientras el reproductor ve el actual, los guarda en
+// memoria y reparte una sola descarga por trozo entre todos los que la pidan.
+var VOD_PREFETCH_AHEAD = 2;        // trozos que se adelantan
+var VOD_MAX_JOBS = 3;              // descargas simultáneas por sesión
+var VOD_CACHE_MAX = 4;             // trozos en memoria por sesión
+var VOD_CACHE_BYTES = 24 * 1024 * 1024;
+var VOD_RANGE_PART_BYTES = 1024 * 1024; // trozo de cada conexión al CDN (Range paralelo)
+var VOD_RANGE_MAX_PARTS = 4;       // conexiones en paralelo por trozo
+var VOD_IDLE_CACHE_MS = 120000;    // sesión sin peticiones: se suelta la caché
 
 // Literales de cabecera CDN para VOD (el User-Agent del media, no el okhttp
 // del portal, como demuestra el cliente de referencia; el App/App-Version
@@ -97,14 +109,30 @@ function createVodStreamManager(options) {
     options = options || {};
     var logger = options.logger || function () {};
     var sessions = Object.create(null);
+    var vodIdleCacheMs = Number(options.vodIdleCacheMs) > 0 ? Number(options.vodIdleCacheMs) : VOD_IDLE_CACHE_MS;
+    var vodGcIntervalMs = Number(options.gcIntervalMs) > 0 ? Number(options.gcIntervalMs) : 30000;
+    // Caché en disco compartida entre clientes (opcional: sin `vodDiskDir`
+    // sólo hay caché en memoria por sesión).
+    var vodDisk = options.vodDiskDir
+        ? vodDiskCacheModule.createVodDiskCache({ dir: options.vodDiskDir, maxBytes: options.vodDiskMaxBytes, logger: logger })
+        : null;
     var gcTimer = setInterval(function () {
         var now = Date.now();
         for (var sid in sessions) {
-            if (Object.prototype.hasOwnProperty.call(sessions, sid) && sessions[sid].expiresAt <= now) {
+            if (!Object.prototype.hasOwnProperty.call(sessions, sid)) continue;
+            var session = sessions[sid];
+            if (session.expiresAt <= now) {
                 delete sessions[sid];
+                continue;
+            }
+            // Un título que nadie mira no debe retener la caché de 4 MiB por trozo.
+            if (session.lastSeenAt && now - session.lastSeenAt > vodIdleCacheMs &&
+                session.segmentOrder && session.segmentOrder.length) {
+                session.segmentCache = Object.create(null);
+                session.segmentOrder = [];
             }
         }
-    }, 30000);
+    }, vodGcIntervalMs);
     if (gcTimer.unref) gcTimer.unref();
 
     function getSession(sid) {
@@ -114,7 +142,26 @@ function createVodStreamManager(options) {
             delete sessions[sid];
             return null;
         }
+        session.lastSeenAt = Date.now();
         return session;
+    }
+
+    // Clave de contenido para la caché en disco: el contentId del media
+    // (público en el catálogo), nunca la URL firmada por sesión. Sin
+    // contentId se usa el path del CDN (estable entre sesiones) hasheado.
+    function diskTagFor(copy) {
+        var text = String((copy && copy.url) || '');
+        var m = /\/vod\/([A-Za-z0-9]+)_media/i.exec(text);
+        if (m) return m[1];
+        var pathname = '';
+        try { pathname = new URL(text).pathname; } catch (e) { pathname = text; }
+        return 'p' + crypto.createHash('sha1').update(pathname).digest('hex').slice(0, 16);
+    }
+
+    // El troceado es función pura del tamaño del archivo, así que el nombre
+    // incluye tamaño y troceado: un cambio de plan no mezcla trozos viejos.
+    function vodDiskName(session, plan, index) {
+        return session.diskTag + '_' + plan.size + '_' + plan.chunkBytes + '_' + index + '.seg';
     }
 
     /** Devuelve true si la ruta es de este módulo (y responde). */
@@ -368,7 +415,12 @@ function createVodStreamManager(options) {
             plan: null,
             planPending: false,
             planWaiters: [],
-            playlists: Object.create(null)
+            playlists: Object.create(null),
+            segmentCache: Object.create(null),
+            segmentOrder: [],
+            segmentJobs: Object.create(null),
+            lastSeenAt: Date.now(),
+            diskTag: diskTagFor(copies[0])
         };
         var streamPath = '/xuper/vod/' + sid + '/s/' + base64UrlEncode(copies[0].url);
         var kind = 'direct';
@@ -398,6 +450,14 @@ function createVodStreamManager(options) {
             seconds: ttl,
             source: servedMedia ? servedMedia[1] : ''
         }));
+        if (kind === 'hls') {
+            // El plan (tamaño y troceado) se mide ya y los primeros trozos
+            // empiezan a bajar antes de que el reproductor pida la playlist.
+            ensurePlan(sid, function (planError, plan) {
+                var current = getSession(sid);
+                if (!planError && plan && current) prefetchVodWindow(current, plan, -1);
+            });
+        }
     }
 
     // ---- GET /s/{b64} ---------------------------------------------------------------
@@ -456,6 +516,11 @@ function createVodStreamManager(options) {
             logger('[vod-stream] playlist hls modo=' + kind + ' bytes=' + plan.size +
                 ' dur=' + plan.duration + 's trozos=' + plan.count);
             respondPlaylist(res, text, req);
+            // El reproductor pedirá el trozo 0 en cuanto reciba la playlist:
+            // el adelanto arranca ya, sin esperar esa petición.
+            if (kind === 'segments' && (!req || req.method !== 'HEAD')) {
+                prefetchVodWindow(current, plan, -1);
+            }
         });
     }
 
@@ -702,9 +767,352 @@ function createVodStreamManager(options) {
 
     // ---- GET /seg/{n}.ts -------------------------------------------------------------
 
-    // Segmento individual: el mismo trozo que usaba BYTERANGE, pero pedido al
-    // CDN con un Range fijo calculado aquí y entregado como archivo completo
-    // (200 + Content-Length) para reproductores que no mandan Range.
+    // ---- Caché, adelanto y descargas compartidas de trozos ----------------------------
+
+    function vodCacheGet(session, index) {
+        var hit = session.segmentCache[index];
+        return hit || null;
+    }
+
+    function vodCachePut(session, index, buffer) {
+        if (!buffer || !buffer.length) return;
+        var pos = session.segmentOrder.indexOf(index);
+        if (pos >= 0) session.segmentOrder.splice(pos, 1);
+        session.segmentCache[index] = { buf: buffer, at: Date.now() };
+        session.segmentOrder.push(index);
+        var bytes = 0;
+        for (var i = 0; i < session.segmentOrder.length; i++) {
+            bytes += ((session.segmentCache[session.segmentOrder[i]] || {}).buf || { length: 0 }).length;
+        }
+        while (session.segmentOrder.length > VOD_CACHE_MAX ||
+               (bytes > VOD_CACHE_BYTES && session.segmentOrder.length > 1)) {
+            var drop = session.segmentOrder.shift();
+            var gone = session.segmentCache[drop];
+            if (gone) bytes -= gone.buf.length;
+            delete session.segmentCache[drop];
+        }
+    }
+
+    function vodActiveJobs(session) {
+        var count = 0;
+        for (var key in session.segmentJobs) {
+            if (Object.prototype.hasOwnProperty.call(session.segmentJobs, key)) count++;
+        }
+        return count;
+    }
+
+    function vodHead(res, job) {
+        res.writeHead(200, {
+            'Content-Type': job.type,
+            'Content-Length': String(job.length),
+            'Cache-Control': 'no-store',
+            'Accept-Ranges': 'bytes',
+            'Access-Control-Allow-Origin': '*'
+        });
+    }
+
+    function vodBroadcastHead(job) {
+        for (var i = 0; i < job.subscribers.length; i++) {
+            try { vodHead(job.subscribers[i], job); } catch (e) { /* nada */ }
+        }
+    }
+
+    function vodBroadcastChunk(job, chunk) {
+        for (var i = 0; i < job.subscribers.length; i++) {
+            try { job.subscribers[i].write(chunk); } catch (e) { /* nada */ }
+        }
+    }
+
+    function vodBroadcastEnd(job) {
+        var list = job.subscribers;
+        job.subscribers = [];
+        for (var i = 0; i < list.length; i++) {
+            try { list[i].end(); } catch (e) { /* nada */ }
+        }
+    }
+
+    function vodPushChunk(job, chunk) {
+        if (job.total + chunk.length <= VOD_CACHE_BYTES) {
+            job.chunks.push(chunk);
+            job.total += chunk.length;
+        }
+        vodBroadcastChunk(job, chunk);
+    }
+
+    function vodFinishJob(session, job) {
+        if (job.done) return;
+        job.done = true;
+        job.parts = null;
+        if (session.segmentJobs[job.index] === job) delete session.segmentJobs[job.index];
+        if (job.total === job.length && job.chunks.length) {
+            var full = Buffer.concat(job.chunks);
+            vodCachePut(session, job.index, full);
+            if (vodDisk && job.diskName) vodDisk.put(job.diskName, full);
+        }
+        vodBroadcastEnd(job);
+    }
+
+    function vodFailJob(session, job, status, message) {
+        if (job.done) return;
+        job.done = true;
+        job.parts = null;
+        if (session.segmentJobs[job.index] === job) delete session.segmentJobs[job.index];
+        var list = job.subscribers;
+        job.subscribers = [];
+        for (var i = 0; i < list.length; i++) {
+            var res = list[i];
+            if (!res.headersSent) {
+                try {
+                    res.writeHead(status || 502, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end(message || 'el servidor del vídeo no respondió');
+                } catch (e) { /* nada */ }
+            } else {
+                try { res.end(); } catch (e2) { /* nada */ }
+            }
+        }
+    }
+
+    // Emite al reproductor las partes ya listas, siempre en orden de bytes.
+    function flushVodParts(job) {
+        while (job.parts && job.nextPart < job.parts.length && job.parts[job.nextPart].ready) {
+            var part = job.parts[job.nextPart];
+            job.nextPart++;
+            vodPushChunk(job, part.buf);
+            part.buf = null;
+        }
+        return !!(job.parts && job.nextPart >= job.parts.length);
+    }
+
+    function vodPartSizes(length) {
+        var count = Math.min(VOD_RANGE_MAX_PARTS, Math.max(1, Math.ceil(length / VOD_RANGE_PART_BYTES)));
+        var size = Math.ceil(length / count);
+        var parts = [];
+        for (var i = 0; i < count; i++) {
+            var start = i * size;
+            var end = Math.min(length - 1, start + size - 1);
+            if (start > end) break;
+            parts.push({ start: start, end: end, buf: null, ready: false });
+        }
+        return parts;
+    }
+
+    function requestVodPart(session, job, targetUrl, partIndex, attempt, depth) {
+        var part = job.parts && job.parts[partIndex];
+        if (!part || job.done) return;
+        var parsed;
+        try {
+            parsed = new URL(targetUrl);
+        } catch (e) {
+            vodPartFailed(session, job, partIndex, attempt, true);
+            return;
+        }
+        var headers = copyHeaders(sessionFindCopy(session, targetUrl) || session.copies[0]);
+        headers.Range = 'bytes=' + (job.offset + part.start) + '-' + (job.offset + part.end);
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: UPSTREAM_TIMEOUT_MS
+        }, function (upstream) {
+            var status = Number(upstream.statusCode) || 0;
+            var location = upstream.headers.location;
+            if (String(status).charAt(0) === '3' && location && depth < MAX_REDIRECTS) {
+                upstream.resume();
+                var absolute = '';
+                try { absolute = new URL(location, targetUrl).toString(); } catch (e) { absolute = ''; }
+                var nextHost = absolute ? liveSign.normalizeAuthority(liveSign.authorityOf(absolute)) : '';
+                if (absolute && nextHost && (session.allowedHosts[nextHost] === true || sessionFindCopy(session, absolute))) {
+                    session.allowedHosts[nextHost] = true;
+                    job.url = absolute;
+                    requestVodPart(session, job, absolute, partIndex, attempt, depth + 1);
+                    return;
+                }
+                vodPartFailed(session, job, partIndex, attempt, true);
+                return;
+            }
+            if (partIndex === 0 && !job.headed) {
+                if (status !== 206) {
+                    // El CDN ignoró el Range: se baja el archivo entero y se
+                    // recorta el tramo sobre la marcha (camino antiguo).
+                    relayWholeUpstream(session, job, upstream);
+                    return;
+                }
+                job.headed = true;
+                vodBroadcastHead(job);
+                for (var p = 1; p < job.parts.length; p++) {
+                    requestVodPart(session, job, job.url, p, 1, 0);
+                }
+            } else if (status !== 206) {
+                upstream.resume();
+                vodPartFailed(session, job, partIndex, attempt, true);
+                return;
+            }
+            var chunks = [];
+            upstream.on('data', function (chunk) { chunks.push(chunk); });
+            upstream.on('end', function () {
+                var buf = Buffer.concat(chunks);
+                if (buf.length !== part.end - part.start + 1) {
+                    vodPartFailed(session, job, partIndex, attempt, buf.length > 0);
+                    return;
+                }
+                part.buf = buf;
+                part.ready = true;
+                if (flushVodParts(job)) {
+                    job.parts = null;
+                    vodFinishJob(session, job);
+                }
+            });
+            upstream.on('error', function () { vodPartFailed(session, job, partIndex, attempt); });
+        });
+        request.on('timeout', function () {
+            request.destroy(new Error('trozo: tiempo agotado'));
+        });
+        request.on('error', function () { vodPartFailed(session, job, partIndex, attempt); });
+        request.end();
+    }
+
+    function vodPartFailed(session, job, partIndex, attempt, giveUp) {
+        if (job.done) return;
+        if (!giveUp && attempt < 2) {
+            requestVodPart(session, job, job.url, partIndex, attempt + 1, 0);
+            return;
+        }
+        job.parts = null;
+        vodFinishJob(session, job);
+    }
+
+    // CDN que ignora el Range: llega el archivo completo desde el byte 0; se
+    // descarta el prefijo del trozo y se cortan sus bytes.
+    function relayWholeUpstream(session, job, upstream) {
+        var seen = 0;
+        var sent = 0;
+        var ended = false;
+        if (!job.headed) {
+            job.headed = true;
+            vodBroadcastHead(job);
+        }
+        upstream.on('data', function (chunk) {
+            if (ended) return;
+            var start = 0;
+            if (seen < job.offset) {
+                var drop = Math.min(job.offset - seen, chunk.length);
+                seen += drop;
+                start = drop;
+            }
+            if (start >= chunk.length) return;
+            var piece = chunk.slice(start, start + Math.max(0, job.length - sent));
+            if (!piece.length) return;
+            sent += piece.length;
+            vodPushChunk(job, piece);
+            if (sent >= job.length) {
+                ended = true;
+                try { upstream.destroy(); } catch (e) { /* nada */ }
+                vodFinishJob(session, job);
+            }
+        });
+        upstream.on('end', function () {
+            if (ended) return;
+            ended = true;
+            vodFinishJob(session, job);
+        });
+        upstream.on('error', function () {
+            if (ended) return;
+            ended = true;
+            vodFinishJob(session, job);
+        });
+    }
+
+    function startVodSegmentJob(session, plan, index) {
+        var existing = session.segmentJobs[index];
+        if (existing) return existing;
+        var offset = index * plan.chunkBytes;
+        var length = Math.min(plan.chunkBytes, plan.size - offset);
+        var job = {
+            index: index,
+            url: session.copies[0].url,
+            offset: offset,
+            status: 0,
+            type: 'video/mp2t',
+            length: length,
+            chunks: [],
+            total: 0,
+            subscribers: [],
+            headed: false,
+            done: false,
+            parts: vodPartSizes(length),
+            nextPart: 0,
+            diskName: vodDisk ? vodDiskName(session, plan, index) : ''
+        };
+        session.segmentJobs[index] = job;
+        requestVodPart(session, job, job.url, 0, 1, 0);
+        return job;
+    }
+
+    // Si el trozo está en disco, lo repone en la caché de memoria de la sesión
+    // y avisa `done(true)`; si no, `done(false)`.
+    function vodDiskLoad(session, plan, index, done) {
+        if (!vodDisk) {
+            done(false);
+            return;
+        }
+        vodDisk.get(vodDiskName(session, plan, index), function (error, buf) {
+            if (buf && buf.length) {
+                vodCachePut(session, index, buf);
+                logger('[vod-stream] trozo ' + index + ' desde disco (' + buf.length + ' bytes)');
+                done(true);
+                return;
+            }
+            done(false);
+        });
+    }
+
+    // Adelanta los trozos siguientes al que se está viendo. Con el CDN a
+    // 3-20 s por trozo de 4 MiB, tener el siguiente ya en memoria es lo que
+    // evita las pausas al cargar y al avanzar. Si el trozo ya está en disco
+    // (visto por otro cliente) no se vuelve a pedir al CDN.
+    function prefetchVodWindow(session, plan, index) {
+        for (var k = 1; k <= VOD_PREFETCH_AHEAD; k++) {
+            (function (next) {
+                if (next < 0 || next >= plan.count) return;
+                if (session.segmentCache[next] || session.segmentJobs[next]) return;
+                vodDiskLoad(session, plan, next, function (hit) {
+                    if (hit || session.expiresAt <= Date.now()) return;
+                    if (session.segmentCache[next] || session.segmentJobs[next]) return;
+                    if (vodActiveJobs(session) >= VOD_MAX_JOBS) return;
+                    startVodSegmentJob(session, plan, next);
+                });
+            })(index + k);
+        }
+    }
+
+    function attachVodSubscriber(session, job, res) {
+        var cached = vodCacheGet(session, job.index);
+        if (cached) {
+            vodHead(res, { length: cached.buf.length, type: 'video/mp2t' });
+            res.end(cached.buf);
+            return;
+        }
+        if (job.done) {
+            res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('el trozo no está disponible');
+            return;
+        }
+        job.subscribers.push(res);
+        res.on('close', function () {
+            var pos = job.subscribers.indexOf(res);
+            if (pos >= 0) job.subscribers.splice(pos, 1);
+        });
+        if (job.headed) {
+            try { vodHead(res, job); } catch (e) { /* nada */ }
+            for (var i = 0; i < job.chunks.length; i++) {
+                try { res.write(job.chunks[i]); } catch (e2) { /* nada */ }
+            }
+        }
+    }
+
+    // Segmento individual: el trozo que pide la playlist 'index.m3u8', servido
+    // como archivo completo (200 + Content-Length) desde la caché o desde una
+    // descarga compartida por rangos en paralelo.
     function serveSegment(sid, index, req, res) {
         var session = getSession(sid);
         if (!session) {
@@ -726,15 +1134,54 @@ function createVodStreamManager(options) {
                 respondError(res, 404, 'segmento fuera de la playlist');
                 return;
             }
-            var offset = index * plan.chunkBytes;
-            var length = Math.min(plan.chunkBytes, plan.size - offset);
-            fetchUpstream(sid, req, res, primary.url, 0, {
-                range: 'bytes=' + offset + '-' + (offset + length - 1),
-                skip: offset,
-                limit: length,
-                contentType: 'video/mp2t',
-                normalize200: true
-            });
+            var current = getSession(sid);
+            if (!current) {
+                respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
+                return;
+            }
+            if (req && req.method === 'HEAD') {
+                var offset = index * plan.chunkBytes;
+                var length = Math.min(plan.chunkBytes, plan.size - offset);
+                vodHead(res, { length: length, type: 'video/mp2t' });
+                res.end();
+                return;
+            }
+            var cached = vodCacheGet(current, index);
+            if (cached) {
+                vodHead(res, { length: cached.buf.length, type: 'video/mp2t' });
+                res.end(cached.buf);
+                prefetchVodWindow(current, plan, index);
+                return;
+            }
+            if (vodDisk) {
+                serveSegmentFromDisk(sid, current, plan, index, res);
+                return;
+            }
+            var job = current.segmentJobs[index] || startVodSegmentJob(current, plan, index);
+            attachVodSubscriber(current, job, res);
+            prefetchVodWindow(current, plan, index);
+        });
+    }
+
+    // Trozo ya guardado en disco por otro cliente (o por una sesión anterior):
+    // se sirve al instante y se repone en la caché de memoria de la sesión.
+    function serveSegmentFromDisk(sid, session, plan, index, res) {
+        vodDiskLoad(session, plan, index, function (hit) {
+            var current = getSession(sid);
+            if (!current) {
+                respondError(res, 404, 'sesión de reproducción finalizada; vuelve a abrir el título');
+                return;
+            }
+            var cached = vodCacheGet(current, index);
+            if (hit && cached) {
+                vodHead(res, { length: cached.buf.length, type: 'video/mp2t' });
+                res.end(cached.buf);
+                prefetchVodWindow(current, plan, index);
+                return;
+            }
+            var job = current.segmentJobs[index] || startVodSegmentJob(current, plan, index);
+            attachVodSubscriber(current, job, res);
+            prefetchVodWindow(current, plan, index);
         });
     }
 
