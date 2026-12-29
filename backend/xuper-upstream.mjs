@@ -116,22 +116,25 @@ export function rankedVodTracks(playData) {
 /** CDN «vod» con auth libre cfl: {bases, auth}. */
 export function vodCdnsFromSlb(slbData) {
   const list = slbData && Array.isArray(slbData.cdn_list) ? slbData.cdn_list : [];
-  const out = [];
+  const cfl = [];
+  const others = [];
   for (const cdn of list) {
     if (!cdn || String(cdn.tag || '') !== 'vod') continue;
     const urls = Array.isArray(cdn.url_list) ? cdn.url_list : [];
     for (const entry of urls) {
       if (!entry || !entry.url) continue;
-      if (!isCflUrl(entry.url) && String(entry.sign_type || '') !== 'cfl') continue;
       if (String(entry.tag || '') !== 'free') continue;
       const bases = [withScheme(cdn.main_addr)];
       const spare = String(cdn.spared_addr || '').trim();
       if (spare && bases.indexOf(withScheme(spare)) < 0) bases.push(withScheme(spare));
-      out.push({ bases: bases.filter(Boolean), auth: String(entry.url) });
+      const isCfl = isCflUrl(entry.url) || String(entry.sign_type || '') === 'cfl';
+      (isCfl ? cfl : others).push({ bases: bases.filter(Boolean), auth: String(entry.url), cfl: isCfl });
       break;
     }
   }
-  return out;
+  // Primero los CDN cfl (los ya probados); después los demás espejos del SLB,
+  // que vod-stream sondea y usa solo si responden (algunos devuelven 403).
+  return cfl.concat(others);
 }
 
 /** Vida del SLB VOD: lo menor entre invalidTime y `expired=` del auth. */

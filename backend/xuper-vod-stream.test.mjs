@@ -372,3 +372,131 @@ test('vod-stream: la caché en disco respeta el tope y expulsa lo más viejo', a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+function startCustomCdn(handler) {
+  return new Promise(resolve => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+// CDN configurable por pruebas de espejos: responde 206 a los rangos; los
+// pequeños (la sonda bytes=0-1) y los grandes (tramos de 1 MiB) pueden llevar
+// retraso propio o devolver error.
+function rangeCdn(media, opts) {
+  const o = opts || {};
+  const size = media.length;
+  const hits = { ranges: [] };
+  return startCustomCdn((req, res) => {
+    const range = String(req.headers.range || '');
+    hits.ranges.push(range);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+    const start = m ? Number(m[1]) : 0;
+    const end = m ? Math.min(Number(m[2]), size - 1) : size - 1;
+    const small = end - start <= 64;
+    const delay = small ? (o.probeDelayMs || 0) : (o.partDelayMs || 0);
+    const send = () => {
+      try {
+        if (res.writableEnded || res.destroyed) return;
+        if (!small && o.partStatus) {
+          res.writeHead(o.partStatus, { 'Content-Type': 'text/plain' });
+          res.end('x');
+          return;
+        }
+        const body = media.subarray(start, end + 1);
+        const headers = { 'Content-Type': 'video/mp2t', 'Content-Length': String(body.length), 'Accept-Ranges': 'bytes' };
+        if (m) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size;
+        res.writeHead(m ? 206 : 200, headers);
+        res.end(body);
+      } catch (e) { /* nada */ }
+    };
+    if (delay > 0) setTimeout(send, delay).unref(); else send();
+  }).then(server => { server.hits = hits; return server; });
+}
+
+function openVodCopies(proxyBase, copies) {
+  return fetch(proxyBase + '/xuper/vod/openstream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ copies, ttlSeconds: 600, hls: true, durationSeconds: 3600 })
+  }).then(res => { assert.equal(res.status, 200); return res.json(); });
+}
+
+test('vod-stream: con varios espejos elige el que responde y el otro queda de respaldo', async () => {
+  const good = await startCdn(MEDIA);
+  const dead = await startCustomCdn((req, res) => { res.writeHead(403, { 'Content-Type': 'text/html' }); res.end('no'); });
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVodCopies(proxyBase, [
+      { url: baseOf(dead) + '/vod/MIRROR_media.ts', auth: 'a', license: 'l', ext: 'ts' },
+      { url: baseOf(good) + '/vod/MIRROR_media.ts', auth: 'a', license: 'l', ext: 'ts' }
+    ]);
+    const sid = sidOf(opened);
+    const playlist = await (await fetch(proxyBase + opened.url)).text();
+    assert.match(playlist, /\/seg\/0\.ts/);
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    assert.ok(Buffer.from(await seg0.arrayBuffer()).equals(MEDIA.subarray(0, CHUNK)));
+  } finally {
+    proxy.close();
+    good.close();
+    dead.close();
+  }
+});
+
+test('vod-stream: si una copia falla a mitad, el tramo pasa al siguiente espejo', async () => {
+  const flaky = await rangeCdn(MEDIA, { partStatus: 500 });
+  const good = await rangeCdn(MEDIA, { probeDelayMs: 80 });
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVodCopies(proxyBase, [
+      { url: baseOf(flaky) + '/vod/FALLO_media.ts', auth: 'a', license: 'l', ext: 'ts' },
+      { url: baseOf(good) + '/vod/FALLO_media.ts', auth: 'a', license: 'l', ext: 'ts' }
+    ]);
+    const sid = sidOf(opened);
+    await (await fetch(proxyBase + opened.url)).text();
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    assert.ok(Buffer.from(await seg0.arrayBuffer()).equals(MEDIA.subarray(0, CHUNK)));
+    const seg1 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/1.ts');
+    assert.equal(seg1.status, 200);
+    assert.ok(Buffer.from(await seg1.arrayBuffer()).equals(MEDIA.subarray(CHUNK)));
+    assert.ok(flaky.hits.ranges.length > 0, 'la copia que falla debe haberse intentado');
+    assert.ok(good.hits.ranges.length > 0, 'el respaldo debe haber servido el trozo');
+  } finally {
+    proxy.close();
+    flaky.close();
+    good.close();
+  }
+});
+
+test('vod-stream: una copia lenta se refuerza con el otro espejo (hedge)', async () => {
+  const slow = await rangeCdn(MEDIA, { partDelayMs: 2000 });
+  const fast = await rangeCdn(MEDIA, { probeDelayMs: 80 });
+  const manager = createVodStreamManager({});
+  const proxy = await startProxy(manager);
+  try {
+    const proxyBase = baseOf(proxy);
+    const opened = await openVodCopies(proxyBase, [
+      { url: baseOf(slow) + '/vod/LENTO_media.ts', auth: 'a', license: 'l', ext: 'ts' },
+      { url: baseOf(fast) + '/vod/LENTO_media.ts', auth: 'a', license: 'l', ext: 'ts' }
+    ]);
+    const sid = sidOf(opened);
+    const started = Date.now();
+    await (await fetch(proxyBase + opened.url)).text();
+    const seg0 = await fetch(proxyBase + '/xuper/vod/' + sid + '/seg/0.ts');
+    assert.equal(seg0.status, 200);
+    const body = Buffer.from(await seg0.arrayBuffer());
+    const elapsed = Date.now() - started;
+    assert.ok(body.equals(MEDIA.subarray(0, CHUNK)));
+    assert.ok(elapsed < 1900, 'el resguardo debe adelantar al espejo lento (tardó ' + elapsed + ' ms)');
+    assert.ok(fast.hits.ranges.some(r => r.indexOf('bytes=') === 0 && r !== 'bytes=0-1'));
+  } finally {
+    proxy.close();
+    slow.close();
+    fast.close();
+  }
+});

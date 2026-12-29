@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -403,4 +403,23 @@ test('addon Xuper: la lista de canales se actualiza con el catálogo vigente del
   assert.equal(saved[0].code, 'cyx_B5C85616AD2DC7C6D66A83E3');
   assert.equal(saved[0].logo, 'https://img.example/gh.png');
   assert.ok(!saved.some(row => row.code === 'cyx_VIEJO'));
+});
+test('xuper-upstream: vodCdnsFromSlb acepta espejos no cfl y deja los cfl primero', async () => {
+  const { vodCdnsFromSlb } = await import('./xuper-upstream.mjs');
+  const slb = {
+    cdn_list: [
+      { tag: 'vod', main_addr: 'uefy.example', spared_addr: 'ycsf.example', url_list: [{ tag: 'free', url: 'a=1&sign_type=cs' }] },
+      { tag: 'vod', main_addr: 'deuw.example', spared_addr: 'deuw.example', url_list: [{ tag: 'free', url: 'b=2&sign_type=goog' }] },
+      { tag: 'vod', main_addr: 'http://yuwc.example', spared_addr: 'http://yuwc.example', url_list: [{ tag: 'free', url: 'c=3&sign_type=cfl' }] },
+      { tag: 'live', main_addr: 'otro.example', url_list: [{ tag: 'free', url: 'd=4&sign_type=cfl' }] }
+    ]
+  };
+  const cdns = vodCdnsFromSlb(slb);
+  assert.equal(cdns.length, 3);
+  assert.equal(cdns[0].auth, 'c=3&sign_type=cfl');
+  assert.deepEqual(cdns[0].bases, ['http://yuwc.example']);
+  assert.equal(cdns[1].auth, 'a=1&sign_type=cs');
+  assert.deepEqual(cdns[1].bases, ['https://uefy.example', 'https://ycsf.example']);
+  assert.equal(cdns[2].auth, 'b=2&sign_type=goog');
+  assert.deepEqual(cdns[2].bases, ['https://deuw.example']);
 });

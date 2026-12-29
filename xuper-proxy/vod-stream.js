@@ -68,6 +68,7 @@ var VOD_CACHE_BYTES = 24 * 1024 * 1024;
 var VOD_RANGE_PART_BYTES = 1024 * 1024; // trozo de cada conexión al CDN (Range paralelo)
 var VOD_RANGE_MAX_PARTS = 4;       // conexiones en paralelo por trozo
 var VOD_IDLE_CACHE_MS = 120000;    // sesión sin peticiones: se suelta la caché
+var VOD_HEDGE_MS = 1200;           // sin cabeceras del CDN: el mismo tramo se pide también a otro espejo
 
 // Literales de cabecera CDN para VOD (el User-Agent del media, no el okhttp
 // del portal, como demuestra el cliente de referencia; el App/App-Version
@@ -419,6 +420,7 @@ function createVodStreamManager(options) {
             segmentCache: Object.create(null),
             segmentOrder: [],
             segmentJobs: Object.create(null),
+            badCopies: Object.create(null),
             lastSeenAt: Date.now(),
             diskTag: diskTagFor(copies[0])
         };
@@ -524,6 +526,46 @@ function createVodStreamManager(options) {
         });
     }
 
+    // Los títulos pueden estar en varios CDN espejo de Xuper (cada uno con su
+    // Content-Auth). Se sondean todos a la vez con el mismo `Range: bytes=0-1`
+    // y la primera copia que declara tamaño queda como primaria: la más rápida
+    // y viva. Las demás quedan de respaldo para `requestVodPart`.
+    function chooseCopy(sid, session, done) {
+        var list = session.copies.slice(0, COPIES_LIMIT);
+        var pending = list.length;
+        var settled = false;
+        var lastError = null;
+        function finish(error, copy, size) {
+            if (settled) return;
+            settled = true;
+            if (error || !copy) {
+                done(error || new Error('ninguna copia declara tamaño'), 0);
+                return;
+            }
+            var rest = [];
+            for (var i = 0; i < session.copies.length; i++) {
+                if (session.copies[i] !== copy) rest.push(session.copies[i]);
+            }
+            session.copies = [copy].concat(rest);
+            logger('[vod-stream] copia primaria elegida entre ' + list.length + ' espejos');
+            done(null, size);
+        }
+        for (var k = 0; k < list.length; k++) {
+            (function (copy) {
+                probeCopySize(sid, copy, 0, function (error, size) {
+                    pending--;
+                    if (error || !(size > 0)) {
+                        session.badCopies[copy.url] = true;
+                        lastError = error || new Error('sin tamaño');
+                        if (pending === 0) finish(lastError, null, 0);
+                        return;
+                    }
+                    finish(null, copy, size);
+                });
+            })(list[k]);
+        }
+    }
+
     // Plan de troceado único por sesión: mide el tamaño total una vez y elige
     // un trozo de al menos HLS_CHUNK_MIN_BYTES alineado a paquetes MPEG-TS de
     // 188 bytes (cada segmento empieza en un byte de sincronía 0x47; un corte a
@@ -553,19 +595,20 @@ function createVodStreamManager(options) {
             if (!session.plan) session.plan = plan;
             for (var j = 0; j < waiters.length; j++) waiters[j](null, session.plan);
         }
-        probeCopySize(sid, session.copies[0], 0, function (error, size) {
+        chooseCopy(sid, session, function (error, size) {
             if (error || !(size > 0)) {
                 settle(error, null);
                 return;
             }
-            if (session.durationSeconds > 0) {
-                settle(null, buildPlan(session, size, session.durationSeconds));
+            var current = getSession(sid) || session;
+            if (current.durationSeconds > 0) {
+                settle(null, buildPlan(current, size, current.durationSeconds));
                 return;
             }
-            measurePtsDuration(sid, session.copies[0], size, function (measured) {
-                var current = getSession(sid) || session;
-                current.ptsDuration = measured > 0 ? measured : 0;
-                settle(null, buildPlan(current, size, current.ptsDuration));
+            measurePtsDuration(sid, current.copies[0], size, function (measured) {
+                var live = getSession(sid) || session;
+                live.ptsDuration = measured > 0 ? measured : 0;
+                settle(null, buildPlan(live, size, live.ptsDuration));
             });
         });
     }
@@ -891,12 +934,31 @@ function createVodStreamManager(options) {
             var start = i * size;
             var end = Math.min(length - 1, start + size - 1);
             if (start > end) break;
-            parts.push({ start: start, end: end, buf: null, ready: false });
+            parts.push({ start: start, end: end, buf: null, ready: false, url: '', tried: null, pending: 0 });
         }
         return parts;
     }
 
-    function requestVodPart(session, job, targetUrl, partIndex, attempt, depth) {
+    // Otra copia/espejo viva que todavía no se probó para este tramo.
+    function nextVodCopy(session, tried) {
+        if (!session.copies || session.copies.length < 2) return null;
+        for (var i = 0; i < session.copies.length; i++) {
+            var copy = session.copies[i];
+            if (!copy || !copy.url) continue;
+            if (tried && tried[copy.url]) continue;
+            if (session.badCopies && session.badCopies[copy.url]) continue;
+            return copy;
+        }
+        return null;
+    }
+
+    // Descarga un tramo (1 MiB) del trozo con Range. Con varios espejos: si el
+    // actual no manda cabeceras en VOD_HEDGE_MS se pide el MISMO tramo a otro
+    // espejo y gana el que termine primero; si una copia falla, el tramo pasa
+    // a la siguiente. `attempt`/`depth` cuentan reintentos y redirects del
+    // mismo intento; un intento nuevo (attempt=1, depth=0) cuenta en
+    // `part.pending` para no dar el trozo por perdido mientras el otro siga.
+    function requestVodPart(session, job, targetUrl, partIndex, attempt, depth, hedge) {
         var part = job.parts && job.parts[partIndex];
         if (!part || job.done) return;
         var parsed;
@@ -906,14 +968,34 @@ function createVodStreamManager(options) {
             vodPartFailed(session, job, partIndex, attempt, true);
             return;
         }
-        var headers = copyHeaders(sessionFindCopy(session, targetUrl) || session.copies[0]);
+        part.url = targetUrl;
+        if (!part.tried) part.tried = Object.create(null);
+        var ownCopy = sessionFindCopy(session, targetUrl);
+        if (ownCopy) part.tried[ownCopy.url] = true;
+        if (attempt === 1 && depth === 0) part.pending = (part.pending || 0) + 1;
+        var headers = copyHeaders(ownCopy || session.copies[0]);
         headers.Range = 'bytes=' + (job.offset + part.start) + '-' + (job.offset + part.end);
         var transport = parsed.protocol === 'https:' ? https : http;
+        var hedgeTimer = null;
+        function clearHedge() {
+            if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+        }
+        if (!hedge && session.copies.length > 1) {
+            hedgeTimer = setTimeout(function () {
+                hedgeTimer = null;
+                if (job.done || !job.parts || part.ready) return;
+                var alt = nextVodCopy(session, part.tried);
+                if (!alt) return;
+                requestVodPart(session, job, alt.url, partIndex, 1, 0, true);
+            }, VOD_HEDGE_MS);
+            if (hedgeTimer.unref) hedgeTimer.unref();
+        }
         var request = transport.request(parsed, {
             method: 'GET',
             headers: headers,
             timeout: UPSTREAM_TIMEOUT_MS
         }, function (upstream) {
+            clearHedge();
             var status = Number(upstream.statusCode) || 0;
             var location = upstream.headers.location;
             if (String(status).charAt(0) === '3' && location && depth < MAX_REDIRECTS) {
@@ -924,20 +1006,29 @@ function createVodStreamManager(options) {
                 if (absolute && nextHost && (session.allowedHosts[nextHost] === true || sessionFindCopy(session, absolute))) {
                     session.allowedHosts[nextHost] = true;
                     job.url = absolute;
-                    requestVodPart(session, job, absolute, partIndex, attempt, depth + 1);
+                    part.url = absolute;
+                    requestVodPart(session, job, absolute, partIndex, attempt, depth + 1, hedge);
                     return;
                 }
                 vodPartFailed(session, job, partIndex, attempt, true);
                 return;
             }
             if (partIndex === 0 && !job.headed) {
-                if (status !== 206) {
+                if (status === 200) {
                     // El CDN ignoró el Range: se baja el archivo entero y se
                     // recorta el tramo sobre la marcha (camino antiguo).
                     relayWholeUpstream(session, job, upstream);
                     return;
                 }
+                if (status !== 206) {
+                    upstream.resume();
+                    vodPartFailed(session, job, partIndex, attempt, true);
+                    return;
+                }
                 job.headed = true;
+                // El resto de tramos van a la copia que realmente respondió
+                // (puede ser el resguardo de otro espejo o la copia de respaldo).
+                job.url = targetUrl;
                 vodBroadcastHead(job);
                 for (var p = 1; p < job.parts.length; p++) {
                     requestVodPart(session, job, job.url, p, 1, 0);
@@ -950,6 +1041,7 @@ function createVodStreamManager(options) {
             var chunks = [];
             upstream.on('data', function (chunk) { chunks.push(chunk); });
             upstream.on('end', function () {
+                if (job.done || part.ready) return;
                 var buf = Buffer.concat(chunks);
                 if (buf.length !== part.end - part.start + 1) {
                     vodPartFailed(session, job, partIndex, attempt, buf.length > 0);
@@ -967,14 +1059,27 @@ function createVodStreamManager(options) {
         request.on('timeout', function () {
             request.destroy(new Error('trozo: tiempo agotado'));
         });
-        request.on('error', function () { vodPartFailed(session, job, partIndex, attempt); });
+        request.on('error', function () { clearHedge(); vodPartFailed(session, job, partIndex, attempt); });
         request.end();
     }
 
     function vodPartFailed(session, job, partIndex, attempt, giveUp) {
         if (job.done) return;
+        var part = job.parts && job.parts[partIndex];
+        if (part && part.ready) return;
+        var url = (part && part.url) || job.url;
         if (!giveUp && attempt < 2) {
-            requestVodPart(session, job, job.url, partIndex, attempt + 1, 0);
+            requestVodPart(session, job, url, partIndex, attempt + 1, 0, false);
+            return;
+        }
+        if (part) {
+            part.pending = Math.max(0, (part.pending || 1) - 1);
+            if (part.pending > 0) return;
+        }
+        var alt = nextVodCopy(session, part && part.tried);
+        if (alt) {
+            if (part) part.url = alt.url;
+            requestVodPart(session, job, alt.url, partIndex, 1, 0, false);
             return;
         }
         job.parts = null;
