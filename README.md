@@ -17,11 +17,12 @@ Cadena de reproducción resuelta por el addon:
 
 ## URL fija 24/7 en VPS (actual)
 
-- **URL del addon:** `https://64.177.88.233:8443/manifest.json` (fija; Vultr Cloud Compute $5/mes, **Mexico City**, Ubuntu 22.04).
-- El addon corre 24/7 con systemd (`chuper-addon.service`, `ADDON_BASE_URL=https://64.177.88.233:8443`, escucha en `127.0.0.1:8787`) y se publica con nginx en el puerto 8443 con un certificado de Let's Encrypt por IP (`shortlived`, renovado por `snap.certbot.renew.timer` + hook que recarga nginx).
+- **URL del addon (dominio):** `https://chuper.dpdns.org/manifest.json` (dominio gratis DigitalPlat + Cloudflare Free, proxy hacia el VPS; respaldo directo: `https://chuper.dpdns.org/manifest.json`).
+- El addon corre 24/7 con systemd (`chuper-addon.service`, `ADDON_BASE_URL=https://chuper.dpdns.org`, escucha en `127.0.0.1:8787`). nginx publica el dominio en el puerto 8443 con el certificado de origen de Cloudflare (`/etc/ssl/chuper`) y mantiene el bloque por IP con Let's Encrypt (`shortlived`).
+- El portal roto la clave 3DES y la version del cliente (portal200001): el proxy usa la clave nueva, cabeceras `apkVer 49920`/`spkgVer`/`X-Request-Trace`/`X-Client-Meta` y la sesion `v3/snToken` -> `v8/active`; hosts espejo publicados como respaldo.
 - **La region importa:** desde EE. UU. (Miami, runners de GitHub) Xuper solo muestra "Peliculas gratuitas", 0 series y el vivo responde 410. Desde Mexico City / Nicaragua / Peru da el catalogo completo (50 peliculas, 50 series) y reproduce.
-- En Stremio: **Addons -> Install from URL** -> `https://64.177.88.233:8443/manifest.json`.
-- Diagnostico: `GET https://64.177.88.233:8443/debug/xuper` (debe devolver `movies.rows: 27` y `series.rows: 31`).
+- En Stremio: **Addons -> Install from URL** -> `https://chuper.dpdns.org/manifest.json`.
+- Diagnostico: `GET https://chuper.dpdns.org/debug/xuper` (debe devolver `movies.rows: 27` y `series.rows: 31`).
 
 ## Puesta en marcha (alternativa: todo en GitHub)
 
@@ -35,7 +36,7 @@ GitHub Pages **no basta**: solo sirve archivos estáticos y no puede ejecutar No
    - Genera la clave en tu PC (solo una vez): `ssh-keygen -t ed25519 -f $env:USERPROFILE\.ssh\serveo_key -C serveo` y pega el contenido de `serveo_key.pub` en la consola de Serveo.
    - En GitHub → *Settings → Secrets and variables → Actions → New repository secret*:
      - `SERVEO_SSH_KEY` = la clave privada `serveo_key` en base64, en una sola línea: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$env:USERPROFILE\.ssh\serveo_key"))`
-     - `SERVEO_SUBDOMAIN` = el nombre que quieras, p. ej. `chuperpicantetv` (tu URL fija será `https://chuperpicantetv.serveousercontent.com/manifest.json`).
+     - `SERVEO_SUBDOMAIN` = el nombre que quieras, p. ej. `chuperpicantetv` (tu URL fija será `https://chuperpicantetv.serveousercontent.com/manifest.json`; el dominio actual es `https://chuper.dpdns.org/manifest.json`).
    - El túnel de cuenta gratuita de Serveo no caduca mientras el SSH siga conectado; el aviso anti-phishing de Serveo solo afecta a navegadores (Stremio recibe el JSON y los streams sin problema).
 
    **B. Cloudflare Tunnel con nombre (URL fija si ya tienes un dominio en Cloudflare)**

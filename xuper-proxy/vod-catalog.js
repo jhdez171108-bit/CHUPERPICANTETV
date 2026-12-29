@@ -38,7 +38,7 @@ var DEFAULT_ITEM_TTL_MS = 10 * 60 * 1000;
 var DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 var DEFAULT_REFRESH_MS = 15 * 60 * 1000;
 
-var DEFAULT_HOSTS = ['eajmnp.hcgv1dt8.com', 'krdwvd.swcaw7qx.com'];
+var DEFAULT_HOSTS = portal.DEFAULT_HOSTS;
 
 var POSTER_URL_RE = /^https:\/\/[a-z0-9.-]+\/public\/images\/[a-z0-9_-][a-z0-9_.-]*$/i;
 var CONTENT_ID_RE = /^[a-z0-9_-]{1,80}$/i;
@@ -293,31 +293,15 @@ function defaultTransport(host, route, bean) {
 }
 
 function baseBean(session) {
-    return {
+    return Object.assign({
         userToken: String((session && session.userToken) || ''),
         userId: String((session && session.userId) || portal.IDENTITY.userId),
         hasPay: String((session && session.hasPay) || '0'),
         userIdentity: String((session && session.userIdentity) || '1'),
         portalCode: PORTAL_CODE,
         appVer: portal.APP_VER,
-        lang: 'es',
-        // Campos del interceptor zb/b.java:283 que el portal exige en cada POST.
-        loginType: '2',
-        appLanguage: 'es',
-        apkVersion: portal.APP_VER,
-        sysVersion: portal.SYS_VERSION,
-        appId: portal.APP_ID,
-        hardwareInfo: portal.IDENTITY.hardwareInfo,
-        model: portal.IDENTITY.model,
-        product: portal.IDENTITY.product,
-        cpu: portal.IDENTITY.cpu,
-        B29: '',
-        reserve1: portal.RESERVE1,
-        deviceToken: '',
-        sn: portal.IDENTITY.sn,
-        drmId: '',
-        sdkVer: 32
-    };
+        lang: 'es'
+    }, portal.deviceDict(session && session.sn));
 }
 
 function isAuthFailure(returnCode, errorMessage) {
@@ -328,6 +312,9 @@ function isAuthFailure(returnCode, errorMessage) {
     // el portal invalida la anterior (aaa100083 y compañeros de ac/f1.java).
     // Los errores de negocio del portal son portalNNNNNN (p. ej. ficha que no
     // existe); el resto (sesión caducada/ inválida) sí reintenta con v8/active.
+    // portal200001 (version retirada) se supera renovando la sesion por otro
+    // host; no es un error de negocio.
+    if (code === 'portal200001') return true;
     if (/^portal\d+$/i.test(code)) return false;
     if (code === 'aaa100027' || code === 'aaa100028' || code === 'aaa100029' ||
         code === 'aaa100030' || code === 'aaa100048' || code === 'aaa100083') return true;
@@ -416,19 +403,34 @@ function createVodCatalog(options) {
                 }
                 var host = hosts[index++];
                 meta.lastAttemptAt = now();
-                return transport(host, '/api/portalCore/v8/active', activeBody()).then(function (result) {
-                    if (!result || !result.ok) {
-                        lastError = 'active_' + sanitizeError(result && (result.error || result.status));
+                return transport(host, '/api/portalCore/v3/snToken', portal.snTokenBody()).then(function (snRes) {
+                    if (!snRes || !snRes.ok || String(snRes.returnCode) !== '0' ||
+                        !snRes.data || !snRes.data.snToken) {
+                        lastError = 'sntoken_' + sanitizeError(
+                            (snRes && (snRes.error || snRes.returnCode || snRes.status)) || 'fail');
                         return attempt();
                     }
-                    if (String(result.returnCode) !== '0' || !result.data || !result.data.userToken) {
-                        lastError = 'active_rc_' + String(result.returnCode) +
-                            (result.errorMessage ? '_' + sanitizeError(result.errorMessage) : '');
+                    var sn = portal.deriveSn(snRes.data.snToken, snRes.data.sn);
+                    return transport(host, '/api/portalCore/v8/active',
+                        portal.activeProfile(sn, snRes.data.snToken)).then(function (result) {
+                        if (!result || !result.ok) {
+                            lastError = 'active_' + sanitizeError(result && (result.error || result.status));
+                            return attempt();
+                        }
+                        if (String(result.returnCode) !== '0' || !result.data || !result.data.userToken) {
+                            lastError = 'active_rc_' + String(result.returnCode) +
+                                (result.errorMessage ? '_' + sanitizeError(result.errorMessage) : '');
+                            return attempt();
+                        }
+                        result.data.sn = sn;
+                        result.data.snToken = snRes.data.snToken;
+                        return { ok: true, host: host, session: result.data };
+                    }, function (error) {
+                        lastError = 'active_' + sanitizeError(error);
                         return attempt();
-                    }
-                    return { ok: true, host: host, session: result.data };
+                    });
                 }, function (error) {
-                    lastError = 'active_' + sanitizeError(error);
+                    lastError = 'sntoken_' + sanitizeError(error);
                     return attempt();
                 });
             }

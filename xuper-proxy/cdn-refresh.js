@@ -28,28 +28,45 @@ var crypto = require('crypto');
 
 // Llave del sobre PortalCore (misma que local-portal.js / protocolo web).
 var PROTOCOL_KEY = Buffer.from(
-    'e7af1ed7de1ffddd7bd3fe37ebdffde9ef3fe1ae39edfeb8', 'hex'
+    'db5ddfdb869cff5e1beffe1cd37fdadb4f7fdfcdde69dd5b', 'hex'
 );
 
 // Identidad real del terminal (misma que local-portal.js).
 var IDENTITY = {
     userId: '987426060',
     portalCode: 'masnew',
-    sn: 'e4245b3d26b2ff211a688fb17e0f50e7',
+    sn: '',
     macAddr: '02:00:00:00:00:00',
     androidId: '92b0ff99f76808b5',
-    product: 'a53x',
-    model: 'SM-A536E',
-    hardwareInfo: 'Samsung',
+    product: 'sdk_gphone64_arm64',
+    model: 'sdk_gphone64_arm64',
+    hardwareInfo: 'ranchu',
     cpu: 'arm64-v8a',
+    drmId: '0iSGEyv2EqiS/nqI/I3hqdu12irw5Q3/uqrWvRFx9bM=',
     clientExt: 'ed481cc47aef12d0d2b30924cf2ea468'
 };
 
-var SYS_VERSION = '2026-10-09 12:18:50_32_12_5.4.32-perf-gda349bfae95e';
+var SYS_VERSION = '2024-12-06 10:43:45_33_13_';
 var APP_ID = 'com.android.msandroid';
-var APK_HEADER_VER = '43404';   // cabecera fija de zb/a.java:79
+var APK_HEADER_VER = '49920';   // cabecera apkVer del cliente actual
 var APP_VER = '49920';          // versionCode real 4.99.20
 var RESERVE1 = '583442714b345572434a4d5769637461545a735936413d3d';
+var SNTOKEN_SALT = 'ntFT65w6itH!lHCPw7D=@qnsFC5adD28';
+var CLIENT_META_SALT = '213f24ac-14b7-4c03-a209-383ead1b014f';
+// Hosts publicados del portal; el DCS sigue mandando y estos solo se prueban
+// cuando el par publicado falla.
+var DEFAULT_HOSTS = [
+    'edastu.udigkkrc.com',
+    'brkhzs.udigkkrc.com',
+    'mptec.dhkrxuzcy.com',
+    'ftmrmy.jdfey0cd.com',
+    'fuxok.nguvmqhpk.com',
+    'eajmnp.hcgv1dt8.com',
+    'hinumz.a878kkoyc.com',
+    'krdwvd.swcaw7qx.com',
+    'osuhk.m3x8o50te.com',
+    'oogoy.f30c96w8.com'
+];
 
 var REQUEST_TIMEOUT_MS = 20000;
 var DEFAULT_INVALID_TIME = 14400;
@@ -106,14 +123,22 @@ function postJson(host, route, body) {
             path: route,
             servername: hostname,
             timeout: REQUEST_TIMEOUT_MS,
-            headers: {
-                'Content-Type': 'application/json;charset=utf-8',
-                'Cache-Control': 'no-store',
-                apk: APP_ID,
-                apkVer: APK_HEADER_VER,
-                spkgVer: SYS_VERSION,
-                'Content-Length': Buffer.byteLength(body)
-            }
+            headers: (function () {
+                var traceId = crypto.randomUUID ? crypto.randomUUID() :
+                    crypto.randomBytes(16).toString('hex');
+                return {
+                    'Content-Type': 'application/json;charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    apk: APP_ID,
+                    apkVer: APK_HEADER_VER,
+                    spkgVer: SYS_VERSION,
+                    'X-Request-Trace': traceId,
+                    'X-Client-Meta': crypto.createHash('md5')
+                        .update(traceId + CLIENT_META_SALT).digest('hex'),
+                    'User-Agent': 'okhttp/3.12.12',
+                    'Content-Length': Buffer.byteLength(body)
+                };
+            })()
         }, function (response) {
             var chunks = [];
             response.on('data', function (chunk) { chunks.push(chunk); });
@@ -161,40 +186,89 @@ function parseEnvelope(body) {
     };
 }
 
-function activeProfile() {
+function deviceDict(sn) {
     return {
-        appId: APP_ID,
-        appLanguage: 'es',
-        b29: '',
-        cpu: IDENTITY.cpu,
-        deviceToken: '',
-        hardwareInfo: IDENTITY.hardwareInfo,
         loginType: '2',
+        appLanguage: 'en',
+        hardwareInfo: IDENTITY.hardwareInfo,
         model: IDENTITY.model,
-        portalCode: '',
         product: IDENTITY.product,
+        cpu: IDENTITY.cpu,
+        B29: '',
         reserve1: RESERVE1,
-        sdkVer: 32,
-        sn: IDENTITY.sn,
+        deviceToken: '',
+        drmId: IDENTITY.drmId,
+        sdkVer: 33,
+        apkVersion: APP_VER,
         sysVersion: SYS_VERSION,
-        authCode: '',
-        authVersion: '',
-        channel: 'WB-STRM',
-        clientExt: IDENTITY.clientExt,
-        macAddr: IDENTITY.macAddr,
-        matadata: '',
-        openNum: 25,
-        signdata: '',
-        snToken: ''
+        appId: APP_ID,
+        sn: String(sn || IDENTITY.sn || '')
     };
 }
 
+function deriveSn(snToken, sn) {
+    var given = String(sn || '').trim().toLowerCase();
+    if (given) return given;
+    return crypto.createHash('md5').update(String(snToken || '') + SNTOKEN_SALT).digest('hex');
+}
+
+function randomHex(bytes) {
+    return crypto.randomBytes(bytes).toString('hex');
+}
+
+function randomMac() {
+    return crypto.randomBytes(6).toString('hex').replace(/(..)(?=.)/g, '$1:');
+}
+
+// v3/snToken: huella del dispositivo + identidad; devuelve { snToken, sn }.
+function snTokenBody() {
+    return Object.assign({
+        board: 'goldfish_arm64',
+        brand: 'google',
+        cpuAbi: 'arm64-v8a',
+        device: 'emu64a',
+        diskInfo: '8GB',
+        display: 'sdk_gphone64_arm64',
+        fingerprint: 'google/sdk_gphone64_arm64/emu64a:14/UE1A.230829.036/11228894:user/release-keys',
+        hardware: 'ranchu',
+        host: 'abfarm',
+        manufacturer: 'Google',
+        ramSize: '4GB',
+        romSize: '8GB',
+        tags: 'release-keys',
+        verId: '',
+        androidId: randomHex(8),
+        cpuId: randomHex(8),
+        serialNumber: randomHex(8),
+        etheMac: randomMac(),
+        gatewayMac: randomMac(),
+        wifiMac: randomMac()
+    }, deviceDict(''));
+}
+
+// v8/active: necesita el snToken y el sn derivados de v3/snToken.
+function activeProfile(sn, snToken) {
+    return Object.assign(deviceDict(sn), {
+        snToken: String(snToken || ''),
+        authVersion: '',
+        authCode: '',
+        preCode: '',
+        macAddr: IDENTITY.macAddr,
+        reserve1: '',
+        openNum: 4,
+        channel: 'default',
+        matadata: '',
+        signdata: ''
+    });
+}
+
 function slbBean(session) {
-    return {
+    return Object.assign({
         userToken: String((session && session.userToken) || ''),
         userId: String((session && session.userId) || IDENTITY.userId),
         hasPay: String((session && session.hasPay) || '0'),
         userIdentity: String((session && session.userIdentity) || '1'),
+        portalCode: IDENTITY.portalCode,
         type: 'merge',
         appVer: APP_VER,
         lang: 'es',
@@ -202,24 +276,8 @@ function slbBean(session) {
         liveCodeList: [IDENTITY.portalCode + '_live'],
         appParams: '',
         reserve1: RESERVE1,
-        pipFlag: '0',
-        // Campos extra que el interceptor zb/b.java:283 añade a TODO cuerpo.
-        loginType: '2',
-        appLanguage: 'es',
-        apkVersion: APP_VER,
-        sysVersion: SYS_VERSION,
-        appId: APP_ID,
-        hardwareInfo: IDENTITY.hardwareInfo,
-        model: IDENTITY.model,
-        product: IDENTITY.product,
-        cpu: IDENTITY.cpu,
-        B29: '',
-        portalCode: IDENTITY.portalCode,
-        deviceToken: '',
-        sn: IDENTITY.sn,
-        drmId: '',
-        sdkVer: 32
-    };
+        pipFlag: '0'
+    }, deviceDict(session && session.sn));
 }
 
 function maskUrl(url) {
@@ -298,7 +356,7 @@ function createCdnRefresher(options) {
     var getPortalHosts = typeof options.getPortalHosts === 'function' ? options.getPortalHosts : null;
     var fallbackHosts = Array.isArray(options.fallbackHosts) && options.fallbackHosts.length
         ? options.fallbackHosts.slice()
-        : ['eajmnp.hcgv1dt8.com', 'krdwvd.swcaw7qx.com'];
+        : DEFAULT_HOSTS.slice();
     var fallbackPath = options.fallbackPath ||
         path.join(__dirname, '..', 'tools', 'region-dumped', 'slb-live.json');
     var intervalOverrideMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : 0;
@@ -372,19 +430,35 @@ function createCdnRefresher(options) {
 
     function attemptHost(host) {
         meta.lastAttemptAt = Date.now();
-        var activeBody = encodeBody(JSON.stringify(activeProfile()));
-        return postJson(host, '/api/portalCore/v8/active', activeBody).then(function (activeRes) {
+        var snBody = encodeBody(JSON.stringify(snTokenBody()));
+        return postJson(host, '/api/portalCore/v3/snToken', snBody).then(function (snRes) {
+            if (!snRes.ok) {
+                return { ok: false, error: 'sntoken_' + (snRes.status || snRes.error || 'fail') };
+            }
+            var snEnv = parseEnvelope(snRes.body);
+            if (String(snEnv.returnCode) !== '0' || !snEnv.data || !snEnv.data.snToken) {
+                return {
+                    ok: false,
+                    error: 'sntoken_rc_' + (snEnv.returnCode || 'null') +
+                        (snEnv.errorMessage ? '_' + snEnv.errorMessage : '')
+                };
+            }
+            var sn = deriveSn(snEnv.data.snToken, snEnv.data.sn);
+            var activeBody = encodeBody(JSON.stringify(activeProfile(sn, snEnv.data.snToken)));
+            return postJson(host, '/api/portalCore/v8/active', activeBody).then(function (activeRes) {
             if (!activeRes.ok) {
                 return { ok: false, error: 'active_' + (activeRes.status || activeRes.error || 'fail') };
             }
             var active = parseEnvelope(activeRes.body);
-            if (active.returnCode !== '0' || !active.data || !active.data.userToken) {
+            if (String(active.returnCode) !== '0' || !active.data || !active.data.userToken) {
                 return {
                     ok: false,
                     error: 'active_rc_' + (active.returnCode || 'null') + (active.errorMessage ? '_' + active.errorMessage : '')
                 };
             }
             var session = active.data;
+            session.sn = sn;
+            session.snToken = snEnv.data.snToken;
             var slbBody = encodeBody(JSON.stringify(slbBean(session)));
             return postJson(host, '/api/portalCore/v15/getSlbInfo', slbBody).then(function (slbRes) {
                 if (!slbRes.ok) {
@@ -405,6 +479,7 @@ function createCdnRefresher(options) {
                     return { ok: false, error: 'slb_sin_cdn_live' };
                 }
                 return { ok: true, data: normalized };
+            });
             });
         });
     }
@@ -530,6 +605,9 @@ module.exports = {
     encodeBody: encodeBody,
     decodeBody: decodeBody,
     activeProfile: activeProfile,
+    snTokenBody: snTokenBody,
+    deriveSn: deriveSn,
+    deviceDict: deviceDict,
     postJson: postJson,
     parseEnvelope: parseEnvelope,
     hostnameOf: hostnameOf,
@@ -538,7 +616,8 @@ module.exports = {
     APP_ID: APP_ID,
     APK_HEADER_VER: APK_HEADER_VER,
     APP_VER: APP_VER,
-    RESERVE1: RESERVE1
+    RESERVE1: RESERVE1,
+    DEFAULT_HOSTS: DEFAULT_HOSTS
 };
 
 // Diagnóstico manual: `node cdn-refresh.js --once` (sin persistir nada).
