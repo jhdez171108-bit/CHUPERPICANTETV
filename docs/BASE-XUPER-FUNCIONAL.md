@@ -1,0 +1,103 @@
+# Base de trabajo: CHUPERPICANTETV + Xuper (verificado 2026-12-29)
+
+> Esta es la fuente de verdad. Antes de investigar otro proyecto o tocar el protocolo,
+> retesta lo de aqui. Solo si algo de aqui falla en vivo se busca mas alla.
+> Ultimo estado: **todo funciona** por https://chuper.dpdns.org (TV en vivo, peliculas y series).
+
+## 1. Que hay montado (produccion)
+
+| Pieza | Valor |
+|---|---|
+| URL del addon | https://chuper.dpdns.org/manifest.json (respaldo directo: https://64.177.88.233:8443/manifest.json) |
+| VPS | Vultr 64.177.88.233 (Mexico City, Ubuntu 22.04). NO tocar la instancia de Miami (149.28.105.67). NO reiniciar el VPS. |
+| SSH | `ssh.exe -i "C:\Users\Cyber Tarea\.ssh\vultr_chuper" -o BatchMode=yes -o StrictHostKeyChecking=no root@64.177.88.233 "<cmd>"` (imprime un banner HTML: ignorarlo) |
+| SSH (archivos) | `scp.exe -i <misma llave> ... root@64.177.88.233:/ruta` |
+| Dominio | chuper.dpdns.org (DigitalPlat FreeDomain, gratis; NS aiden/nicole.ns.cloudflare.com). Vence 2027-12-29. |
+| Cloudflare | Zona chuper.dpdns.org id `e20a28e1abcb1b69650b5e1367ad8564` (cuenta `92e459cccfe98dcd54234ada4dcbc859`), plan Free, activa. A `@` y `addon` -> 64.177.88.233, proxied. ssl=strict, always_use_https=on, cache_level=aggressive. |
+| Origin Rule (Cloudflare) | `http_request_origin` id 8d6abff267004bd0b10b12e8b576a9a7: puerto de origen 8443 para chuper.dpdns.org y addon.chuper.dpdns.org (el 443 del VPS lo usa hcr-server). |
+| Cache Rules (Cloudflare) | ruleset `http_request_cache_settings` id f7be78ea846043deb962198bfc6ac69f: (1) bypass para /manifest.json, /health, /catalog/*, /meta/*, /stream/*, /xuper/live/*, /debug/*; (2) logo; (3) /xuper/vod/* cache 30 dias borde / 1 dia navegador. |
+| Certificado de origen | /etc/ssl/chuper/origin.key y origin.crt (Cloudflare Origin CA, SAN chuper.dpdns.org + *.chuper.dpdns.org). |
+| nginx | `sites-enabled/chuper-domain`: listen 8443 ssl, server_name chuper.dpdns.org addon.chuper.dpdns.org, proxy 127.0.0.1:8787 (proxy_buffering off, timeouts 120 s). `chuper-https` (8443 default_server, cert Let's Encrypt /etc/letsencrypt/live/chuper-ip/) sirve la IP. Tras tocar nginx: `nginx -t && systemctl reload nginx`. |
+| Servicio | `/etc/systemd/system/chuper-addon.service` -> node /opt/chuperpicantetv/backend/xuper-addon.mjs, PORT=8787, HOST=127.0.0.1, XUPER_PROXY_PORT=8788, ADDON_BASE_URL=https://chuper.dpdns.org, Restart=always. El addon lanza como hijo `xuper-proxy/server.js` en 127.0.0.1:8788. Reiniciar: `systemctl restart chuper-addon`. |
+| Codigo en VPS | /opt/chuperpicantetv (backend/, xuper-proxy/, data/, tools/). |
+| Respaldos | /opt/chuperpicantetv/xuper-proxy.bak-20261229-p200001, /opt/chuperpicantetv.bak-20261229-2..5, chuper-addon.service.bak-20261229. |
+| Repo | https://github.com/jhdez171108-bit/CHUPERPICANTETV, clon local `C:\Users\Cyber Tarea\OpenUncensored\CHUPERPICANTETV`. Push: `powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Cyber Tarea\OpenUncensored\.ghpush-chuper.ps1"`. |
+| Zona vieja | jinchonichaserver.shop (Nominalia, vence 21-ene-2027, no se renueva; zona CF en pending). Ya no importa. |
+| Borradores locales | `C:\Users\Cyber Tarea\OpenUncensored\.work-xuper` (archivos parcheados + .orig). El repo es la fuente de verdad. |
+
+## 2. Lo que funcionaba y lo que cambio (29-dic-2026)
+
+- **Sintoma:** el catalogo principal salia vacio (`{"metas":[]}`) aunque la busqueda si listaba y reproducia. En logs: `portal_rc_portal200001`, `active_rc_portal200001_版本已停止使用` ("version detenida").
+- **Causa real:** Xuper retiro/roto el protocolo viejo (clave 3DES `e7af1ed7...`, cabecera `apkVer 43404`, activacion directa con `v8/active`). Respondia `portal200001` de forma intermitente (9 de 12 llamadas a `v8/active`; `getShelveData` 10 de 10). No era Cloudflare ni el dominio.
+- **Solucion aplicada (la que funciona):** la misma que usa el port comunitario XuperTV/Kino (repo cristianco7/XUPER-HYDRA-PORT-WEBOS, `magis.js`, actualizado 28-dic-2026). Aplicada en `cdn-refresh.js`, `vod-catalog.js`, `vod-play.js`, `live-license.js` del proxy. Commit `1e181df`.
+- **Si el portal vuelve a cambiar:** comparar primero `magis.js` de ese repo (constantes al inicio del archivo) y portar los valores; no inventar.
+
+### 2.1 Protocolo PortalCore que funciona (verificado)
+
+- **Sobre:** 3DES-EDE/ECB/PKCS5, clave hex `db5ddfdb869cff5e1beffe1cd37fdadb4f7fdfcdde69dd5b` (rotada; la vieja era e7af1ed7de1ffddd7bd3fe37ebdffde9ef3fe1ae39edfeb8, que sigue en local-portal.js solo para decodificar entradas). Cuerpo = hex(base64(cifrado)). Si la respuesta trae `data` como texto, se descifra con la misma clave y se parsea.
+- **Cabeceras POST:** `apk: com.android.msandroid`, `apkVer: 49920`, `spkgVer: 2024-12-06 10:43:45_33_13_`, `X-Request-Trace: <uuid v4>`, `X-Client-Meta: md5(trace + "213f24ac-14b7-4c03-a209-383ead1b014f")`, `User-Agent: okhttp/3.12.12`, `Content-Type: application/json;charset=utf-8`.
+- **Hosts del portal (10):** edastu.udigkkrc.com, brkhzs.udigkkrc.com, mptec.dhkrxuzcy.com, ftmrmy.jdfey0cd.com, fuxok.nguvmqhpk.com, eajmnp.hcgv1dt8.com, hinumz.a878kkoyc.com, krdwvd.swcaw7qx.com, osuhk.m3x8o50te.com, oogoy.f30c96w8.com. El DCS devuelve eajmnp/krdwvd; edastu responde rapido. Estan en `DEFAULT_HOSTS` de cdn-refresh.js y los modulos lo usan.
+- **Identidad de dispositivo (deviceDict):** loginType `2`, appLanguage `en`, hardwareInfo `ranchu`, model y product `sdk_gphone64_arm64`, cpu `arm64-v8a`, B29 ``, reserve1 `583442714b345572434a4d5769637461545a735936413d3d`, deviceToken ``, drmId `0iSGEyv2EqiS/nqI/I3hqdu12irw5Q3/uqrWvRFx9bM=`, sdkVer `33`, apkVersion `49920`, sysVersion `2024-12-06 10:43:45_33_13_`, appId `com.android.msandroid`, sn.
+- **Sesion (2 pasos obligatorios):**
+  1. `POST /api/portalCore/v3/snToken` con deviceDict + huella (board goldfish_arm64, brand google, cpuAbi arm64-v8a, device emu64a, diskInfo 8GB, display sdk_gphone64_arm64, fingerprint google/sdk_gphone64_arm64/emu64a:14/UE1A.230829.036/11228894:user/release-keys, hardware ranchu, host abfarm, manufacturer Google, ramSize 4GB, romSize 8GB, tags release-keys, verId "", androidId/cpuId/serialNumber hex aleatorio, etheMac/gatewayMac/wifiMac MAC aleatorias) -> `{snToken, isNew}`.
+  2. `sn` = el de la respuesta; si falta, `md5(snToken + "ntFT65w6itH!lHCPw7D=@qnsFC5adD28")`.
+  3. `POST /api/portalCore/v8/active` con deviceDict(sn) + `snToken`, authVersion "", authCode "", preCode "", macAddr `02:00:00:00:00:00`, reserve1 "", openNum 4, channel "default", matadata "", signdata "" -> `{userId, userToken, ...}`.
+- **Bean base de cada llamada:** portalCode `masnew`, userId, userToken, hasPay, userIdentity, appVer `49920`, lang `es` + deviceDict(sn).
+- **Rutas y parametros verificados:**
+  - `getNextColumns` `{columnCode: "masnew_movies" | "masnew_series" | ..., pageNum, pageSize, version: ""}` -> `recommendList` (27 filas en movies, 31 en series; cada fila trae hasta 10 fichas de muestra en `assetList`).
+  - `v3/getShelveData` `{columnId, columnType: "2", pageNum, pageSize, numDisplay: null, encryptVersion: 0}` -> `assetList`, `assetListTotalSize` (columna All de movies 76263: 32108 fichas; All de series 76235: 21947).
+  - `v3/searchByName` `{value, type: "1", columnId: "", filter: "", pageNum, pageSize}` -> `totalSize`, `searchItemList`.
+  - `v4/getItemData` `{contentId, type: "1" (o "0" para series), sortType, language, macAddr}`.
+  - `v10/startPlayVOD` `{columnId: 0, contentId, seriesContentId, type: "1", startTime: 0, authType: ""}` -> pistas; `v14/getSlbInfo` `{type: "merge", encMediaSupported: 1, liveCodeList: ["masnew_live"], appParams: "", pipFlag: "0"}` -> CDN vod.
+  - Vivo: `v6/getLiveData` / `v4/startPlayLive` (1034 canales, 2142 direcciones; licencia ~7 dias). `v15/getSlbInfo` -> CDN live.
+- **portal200001** = "版本已停止使用". Con el protocolo nuevo todas las llamadas dan `returnCode "0"`. En los modulos, `portal200001` se trata como fallo de sesion (renueva) y demas `portalNNNNNN` son errores de negocio.
+
+## 3. Addon (rutas propias, base https://chuper.dpdns.org)
+
+- `GET /manifest.json` (logo en https://chuper.dpdns.org/logo.svg), `GET /health`, `GET /debug/xuper` (debe dar `movies.rows: 27` y `series.rows: 31`).
+- Catalogos: `/catalog/movie/chuperpicantetv_peliculas.json`, `/catalog/series/chuperpicantetv_series.json`, `/catalog/tv/chuperpicantetv_live.json` (50 metas por pagina, 100 canales por pagina). Genero/busqueda: `/catalog/movie/chuperpicantetv_peliculas/search=<texto>.json`, `/catalog/movie/chuperpicantetv_peliculas/genre=<genero>.json`.
+- `/meta/movie/<id>.json`, `/meta/series/<id>.json`, `/stream/movie/<id>.json`, `/stream/series/<id>.json`, `/stream/tv/<id>.json`.
+- IDs: pelicula `chupervod_m_<contentId>`, serie `chupervod_s_<contentId>`, episodio `chupervod_s_<contentId>:<temporada>:<episodio>`.
+- URLs que devuelve el stream: `https://chuper.dpdns.org/xuper/vod/<sid>/index.m3u8` (HLS VOD, segmentos `seg/<n>.ts`) o `https://chuper.dpdns.org/xuper/live/ch/<code>/playlist.m3u8` (HLS vivo). Imagenes: `/xuper/image?url=...&w=&h=`.
+
+## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
+
+```powershell
+# 1) salud y catalogo
+curl.exe -s -m 30 -A "TavoTV" "https://chuper.dpdns.org/debug/xuper"
+curl.exe -s -m 60 -A "TavoTV" -o "$env:TEMPm.json" -w "%{http_code} %{size_download}" "https://chuper.dpdns.org/catalog/movie/chuperpicantetv_peliculas.json"
+curl.exe -s -m 60 -A "TavoTV" -o "$env:TEMPs.json" -w "%{http_code} %{size_download}" "https://chuper.dpdns.org/catalog/series/chuperpicantetv_series.json"
+# 2) pelicula: meta -> stream -> playlist -> segmento
+curl.exe -s -m 60 -A "TavoTV" "https://chuper.dpdns.org/stream/movie/chupervod_m_73C32976855511EBA8AD001E6748F743.json"
+# (usar la url devuelta) .../xuper/vod/<sid>/index.m3u8  y luego .../xuper/vod/<sid>/seg/0.ts -> 200 video/mp2t
+# 3) serie: /meta/series/chupervod_s_51E8018010D843FF9EA262CBD722FB11.json -> videos[0].id -> /stream/series/<id>.json
+# 4) vivo: /catalog/tv/chuperpicantetv_live.json -> primer id -> /stream/tv/<id>.json -> playlist -> primer segmento 200 video/mp2t
+```
+
+Ultima pasada OK: Audrey (chupervod_m_73C32976855511EBA8AD001E6748F743) seg/0.ts 4.19 MB; serie Tsuihou... (chupervod_s_51E8018010D843FF9EA262CBD722FB11) T1E1 -> /xuper/vod/195c38da59580d55e6c3e62a/index.m3u8; canal GH VIP S9 HD (chuperpicante_cyx_B5C85616AD2DC7C6D66A83E3) segmento 1.5 MB.
+
+## 5. Diagnostico rapido si algo falla
+
+```powershell
+$ssh = "C:UsersCyber Tarea.sshultr_chuper"
+ssh.exe -i $ssh -o BatchMode=yes -o StrictHostKeyChecking=no root@64.177.88.233 "systemctl is-active chuper-addon; journalctl -u chuper-addon --since '15 min ago' --no-pager | grep -E 'vod-catalog|vod-play|live-license|cdn-refresh|portal200001|respaldo' | tail -30; curl -s -m 15 http://127.0.0.1:8787/debug/xuper"
+```
+
+- "fichas-columna-respaldo" o "columnas-vod-respaldo" = el portal no respondio; mirar el codigo rc en el log. Si es `portal200001` otra vez: el portal volvio a rotar -> comparar con magis.js del repo XUPER-HYDRA y actualizar constantes (clave, cabeceras, versiones, hosts o flujo de sesion).
+- Probador aislado sin tocar produccion: copiar el proxy a /tmp/xp-test en el VPS (`cp -a /opt/chuperpicantetv/xuper-proxy /tmp/xp-test`), subir los .js con scp y ejecutar un script node que haga `require('/tmp/xp-test/vod-catalog.js').createVodCatalog({logger})` y llame `getTab('movies',{force:true})`, `getShelveData`, `vodPlay.getPlay`.
+- Despliegue: editar en local (C:\Users\Cyber Tarea\OpenUncensored\.work-xuper o repo), `node --check`, scp a /opt/chuperpicantetv/xuper-proxy/, `node --check` en el VPS, `systemctl restart chuper-addon`, esperar ~8 s y correr las pruebas de humo. Despues copiar al repo y push.
+- No usar apply_patch para estos .js (falla por CRLF): editar con scripts Node/PowerShell.
+
+## 6. Cloudflare: lo que ya se probo
+
+- Con la zona activa y las reglas puestas, **todo responde `cf-cache-status: DYNAMIC`** (incluso una regla temporal solo para /logo.svg). La regla si existe en el ruleset y las versiones se aplican; es comportamiento de la zona Free (reportes 2026 en el foro de Cloudflare). No bloquea la reproduccion; el VPS sirve los segmentos.
+- Si algun dia cachea: la ruta VOD lleva un `sid` por sesion, asi que la cache no se compartiria entre clientes; haria falta una ruta estable por contentId.
+- Administrar Cloudflare por API sin token: Brave con `--remote-debugging-port=9222` y la pestana de dash.cloudflare.com abierta; `node "$env:TEMP\cfx3.mjs" <METHOD> <path> [bodyFile|-] [outFile]` (poner `-` si no hay cuerpo; el outFile empieza con la linea de estado HTTP). Ej.: PUT a `/api/v4/zones/e20a28e1abcb1b69650b5e1367ad8564/rulesets/phases/http_request_cache_settings/entrypoint` con `{"rules":[...]}` (reemplaza todas las reglas; mandar siempre las 3).
+- DigitalPlat: cuenta jhdez171108-bit (login GitHub), dominio chuper.dpdns.org; issue abierto y resuelto en DigitalPlatDev/FreeDomain-Issues#1141.
+
+## 7. Preferencias del usuario
+
+- Habla espanol; respuestas cortas y directas; quiere resultados hechos, no instrucciones largas.
+- Windows con PowerShell (no bash). Node disponible.
+- No gastar en servicios nuevos: dominio gratis (DigitalPlat), Cloudflare Free, VPS actual. No renovar jinchonichaserver.shop.
+- En el addon prueba 1 pelicula, 1 serie y 1 canal al azar, no todo uno por uno.
