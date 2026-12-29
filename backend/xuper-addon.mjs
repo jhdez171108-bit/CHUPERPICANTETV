@@ -37,7 +37,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.11';
+const ADDON_VERSION = '2.0.12';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const LIVE_CATEGORY_PREFIX = LIVE_CATALOG_ID + '_';
 const PREFIX_LIVE = 'chuperpicante_';
@@ -685,10 +685,11 @@ function liveChannelPath(code) {
 // (reinicio del addon o del proxy, o sesion vencida) se abre otra y el
 // reproductor sigue con la misma URL sin quedarse en 404.
 async function serveStableLivePlaylist(req, res, code) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let force = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
     let resolved;
     try {
-      resolved = await openLiveCached(code, attempt > 0);
+      resolved = await openLiveCached(code, force);
     } catch (error) {
       console.error('[xuper-addon] live ' + code + ' no abrio: ' + (error && error.message ? error.message : 'error'));
       break;
@@ -709,7 +710,11 @@ async function serveStableLivePlaylist(req, res, code) {
       });
       return res.end(req.method === 'HEAD' ? undefined : text);
     }
-    if (response && response.status !== 404) break;
+    // Un 404 es la sesion del firmador (se abre otra); un 502 o un corte de
+    // tiempo se reintenta sobre la MISMA sesion: reabrir pierde la cache de
+    // segmentos y el adelanto, y ademas pide otro playCode al portal.
+    if (response && response.status === 404) force = true;
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 120));
   }
   res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
   res.end('canal en vivo no disponible');

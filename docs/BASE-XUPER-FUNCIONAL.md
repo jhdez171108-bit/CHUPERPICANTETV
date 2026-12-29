@@ -60,6 +60,38 @@
 - IDs: pelicula `chupervod_m_<contentId>`, serie `chupervod_s_<contentId>`, episodio `chupervod_s_<contentId>:<temporada>:<episodio>`.
 - URLs que devuelve el stream: `https://chuper.dpdns.org/xuper/vod/<sid>/index.m3u8` (HLS VOD, segmentos `seg/<n>.ts`) o `https://chuper.dpdns.org/xuper/live/ch/<code>/playlist.m3u8` (HLS vivo). Imagenes: `/xuper/image?url=...&w=&h=`.
 
+## 3.1 Vivo (TV): como funciona y que se cambio (29-dic-2026, addon 2.0.12)
+
+**Sintoma:** cortes y pantallas negras de hasta ~30 s en Tavo TV (los canales se caen al rato; el VOD no).
+**Causa (medida, no supuesta):** no era Cloudflare ni el dominio; es el CDN de Xuper + fallos propios del proxy.
+
+Lo medido el 29-dic desde el VPS contra el CDN de Xuper:
+- GET completo de un segmento de 2.28 MB: **51.9 s** (44 KB/s). El mismo segmento por rangos: sonda de 256 KiB en 0.94 s y el resto (2.02 MB) en 3 rangos en paralelo en **1.4 s**. El CDN va rapido por rangos y a trompicones si se pide entero.
+- Playlist del CDN: el CDN #1 contesta en 60-500 ms pero a rachas da **409/404** o no contesta (logs `playlist CDN #n respondio 409/404`); los CDN #2/#3 suelen ser 404 para ese canal.
+- El CDN **re-firma cada segmento en cada refresco**: mismos nombres (`..._<canal>_shisui_<id>.ts`) con `Expires=` y `Signature=` nuevos.
+
+Fallos que habia en `xuper-proxy/live-stream.js`:
+1. Identidad del segmento = nombre + query. Como la firma cambia en cada refresco, los mismos 6 segmentos contaban como nuevos: la ventana de 12 quedaba con 6 segmentos duplicados dos veces, `MEDIA-SEQUENCE` saltaba de 6 en 6 y la cache no servia (se re-descargaba todo cada refresco).
+2. Si un trozo por rangos fallaba o el CDN cortaba a mitad, `finishJob` cerraba el segmento con `Content-Length` del total y los bytes que hubiera, y ademas lo cacheaba 60 s: el reproductor recibia un TS cortado (corte / pantalla negra).
+3. Sin reintentos de la sonda; timeout de 12 s; el GET completo (cuando el CDN ignora rangos) podia tardar 50 s.
+4. La playlist se pedia CDN por CDN en fila (hasta 9 s); con rachas de 409/404 solo se servia el respaldo 25 s y al vencer el addon reabria sesion (nuevo `sid` = cache y adelanto perdidos, y otro `playCode` al portal -> mas 409).
+
+Cambios (addon 2.0.12):
+- `segmentKey(url)` = solo el nombre del archivo. Ventana sin duplicados, secuencia +1 por segmento nuevo; cache y descargas en curso por nombre; la ventana actualiza la URL firmada mas reciente de cada segmento.
+- Segmento: sonda de 256 KiB -> resto en trozos de ~384 KiB con hasta 6 conexiones a la vez; cada trozo con 4 s sin datos / 7 s de tope, hasta 4 intentos; un trozo >256 KiB que falla dos veces se parte en dos mitades; si un trozo se rinde, `job.incomplete` y **no se cachea**; `finishJob` solo cachea cuando `total >= esperado`.
+- Ventana y cache: `LIVE_WINDOW_SEGMENTS=12`, `PREFETCH_AHEAD=4`, `MAX_SEGMENT_JOBS=4`, 10 segmentos / 18 MB por sesion (el VPS tiene 1 GB), TTL 60 s, cache ociosa se suelta a los 90 s.
+- Playlist (`refreshPlaylist`): se pregunta primero al CDN preferido; si falla, los demas a la vez y gana el primero que devuelva HLS; una ronda de reintento a los ~180 ms; 3 s por CDN y 7 s de presupuesto; si no hay senal se sirve el ultimo playlist bueno hasta **60 s** (`PLAYLIST_STALE_MS`).
+- Sondeo de fondo (`ensurePoller`): mientras el reproductor pide el playlist (ultimos 60 s) se refresca la ventana cada ~2.5 s y se adelantan segmentos aunque el reproductor no pida en ese instante; si el playlist tiene <= 6 s se entrega al instante; el sondeo se apaga solo cuando nadie mira.
+- `serveStableLivePlaylist` (`backend/xuper-addon.mjs`): 3 intentos; solo un 404 del proxy reabre sesion (sesion perdida); un 502 o corte de tiempo reintenta la MISMA sesion; pausa de 120 ms.
+
+Verificado despues (por https://chuper.dpdns.org, GH VIP S9 HD, 80 s simulando Tavo TV): 50 segmentos bajados, 0 malos (TS con sync cada 188 bytes y `Content-Length` exacto), 0 lentos (>3 s), max 2.2 s, playlist max 242 ms, 0 fallos, 0 duplicados, secuencia +1. Tambien OK: NBA Eventos, BALLY SPORTS MIDWEST HD, ANTENA LATINA HD y la pelicula Audrey (playlist 200 y segmentos 200 integros).
+
+Como reprobar:
+- `node "$env:TEMP\tavo-sim.cjs" <indice> <segundos>` en el PC: simula Tavo TV por el dominio y valida el TS (sync 0x47) y el Content-Length.
+- `node "$env:TEMP\smoke.cjs"`: 3 canales al azar + pelicula.
+- En el VPS: `/tmp/livediag.mjs <code> 50` (playlist directa a cada CDN) y `/tmp/segdiag.mjs <code>` (GET completo vs rangos). Codigos de canal en `/catalog/tv/chuperpicantetv_live.json` (el id quita `chuperpicante_`).
+- Respaldos: `/opt/chuperpicantetv/xuper-proxy.bak-20261229-livefix` y `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261229-livefix`.
+
 ## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
 
 ```powershell
@@ -101,3 +133,4 @@ ssh.exe -i $ssh -o BatchMode=yes -o StrictHostKeyChecking=no root@64.177.88.233 
 - Windows con PowerShell (no bash). Node disponible.
 - No gastar en servicios nuevos: dominio gratis (DigitalPlat), Cloudflare Free, VPS actual. No renovar jinchonichaserver.shop.
 - En el addon prueba 1 pelicula, 1 serie y 1 canal al azar, no todo uno por uno.
+- El vivo se prueba simulando al reproductor 60-90 s por el dominio (ver 3.1), no solo pidiendo un segmento.

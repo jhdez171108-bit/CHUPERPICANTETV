@@ -28,21 +28,29 @@ var liveSign = require('./live-sign');
 
 var SIGN_HEADERS_LIMIT = 4;      // CDNs máximo guardadas por sesión
 var OPEN_BODY_LIMIT = 16 * 1024; // 16 KiB: el contexto cabe de sobra
-var UPSTREAM_TIMEOUT_MS = 12000; // segmento
-var PLAYLIST_TIMEOUT_MS = 6000;  // playlist: si el CDN no contesta, se pasa al siguiente
-var PLAYLIST_DEADLINE_MS = 9000; // presupuesto total para hallar un CDN con señal
-var PLAYLIST_STALE_MS = 25000;   // si todos los CDN fallan, se sirve el último playlist bueno
+var UPSTREAM_TIMEOUT_MS = 12000; // segmento: espera sin datos
+var PLAYLIST_TIMEOUT_MS = 3000;  // playlist: espera por CDN en cada ronda (se preguntan a la vez)
+var PLAYLIST_DEADLINE_MS = 7000; // presupuesto total para hallar un CDN con señal
+var PLAYLIST_STALE_MS = 60000;   // si todos los CDN fallan, se sirve el último playlist bueno
 var LIVE_WINDOW_SEGMENTS = 12;   // ventana propia (el portal manda solo 6 = ~30 s)
 var EXTRAS_TTL_MS = 12000;       // un segmento que el CDN ya no lista se conserva un poco más
-var SEGMENT_CACHE_MAX = 8;       // segmentos en memoria por sesión (los más recientes)
-var SEGMENT_CACHE_BYTES = 20 * 1024 * 1024; // tope de bytes en memoria por sesión
+var SEGMENT_CACHE_MAX = 10;      // segmentos en memoria por sesión (los más recientes)
+var SEGMENT_CACHE_BYTES = 18 * 1024 * 1024; // tope de bytes en memoria por sesión (VPS con 1 GB)
 var SEGMENT_CACHE_TTL_MS = 60000; // vida de un segmento en la caché
-var PREFETCH_AHEAD = 5;          // segmentos nuevos que se adelantan del CDN
-var MAX_SEGMENT_JOBS = 5;        // descargas simultáneas por sesión (adelanto incluido)
+var PREFETCH_AHEAD = 4;          // segmentos nuevos que se adelantan del CDN
+var MAX_SEGMENT_JOBS = 4;        // descargas simultáneas por sesión (adelanto incluido)
 var RANGE_FIRST_BYTES = 262144;  // primera petición por rangos (256 KiB): revela el tamaño total
-var RANGE_PART_BYTES = 524288;   // trozo de cada conexión extra (512 KiB)
-var RANGE_MAX_PARTS = 4;         // conexiones en paralelo por segmento (sonda incluida)
-var SESSION_IDLE_CACHE_MS = 120000; // sesión sin peticiones: se suelta la caché (memoria)
+var RANGE_PART_BYTES = 393216;   // trozo de cada conexión (384 KiB)
+var RANGE_MAX_PARTS = 6;         // conexiones en paralelo por segmento
+var SEGMENT_PART_IDLE_MS = 4000;    // trozo: 4 s sin datos -> se corta y se repite en otra conexión
+var SEGMENT_PART_DEADLINE_MS = 7000; // trozo: más de 7 s aunque gotee -> se corta y se repite
+var SEGMENT_PART_ATTEMPTS = 4;      // intentos por trozo antes de rendirse
+var SEGMENT_SPLIT_BYTES = 262144;   // un trozo mayor que esto que falla se parte en dos
+var SEGMENT_JOB_DEADLINE_MS = 40000; // tope total de un segmento
+var POLL_INTERVAL_MS = 2500;        // sondeo de fondo de la ventana mientras alguien mira
+var POLL_IDLE_MS = 60000;           // sin peticiones del reproductor: el sondeo se apaga
+var POLL_FRESH_MS = 6000;           // playlist refrescado hace menos: se entrega al instante
+var SESSION_IDLE_CACHE_MS = 90000; // sesión sin peticiones: se suelta la caché (memoria)
 var MAX_REDIRECTS = 2;
 
 function clampNumber(value, min, max, fallback) {
@@ -69,6 +77,9 @@ function createLiveStreamManager(options) {
     var extrasTtlMs = Number(options.extrasTtlMs) > 0 ? Number(options.extrasTtlMs) : EXTRAS_TTL_MS;
     var playlistStaleMs = Number(options.playlistStaleMs) > 0 ? Number(options.playlistStaleMs) : PLAYLIST_STALE_MS;
     var playlistDeadlineMs = Number(options.playlistDeadlineMs) > 0 ? Number(options.playlistDeadlineMs) : PLAYLIST_DEADLINE_MS;
+    var pollIntervalMs = Number(options.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : POLL_INTERVAL_MS;
+    var pollIdleMs = Number(options.pollIdleMs) > 0 ? Number(options.pollIdleMs) : POLL_IDLE_MS;
+    var playlistFreshMs = Number(options.playlistFreshMs) > 0 ? Number(options.playlistFreshMs) : POLL_FRESH_MS;
     var sessionIdleCacheMs = Number(options.sessionIdleCacheMs) > 0 ? Number(options.sessionIdleCacheMs) : SESSION_IDLE_CACHE_MS;
     var gcIntervalMs = Number(options.gcIntervalMs) > 0 ? Number(options.gcIntervalMs) : 30000;
     var sessions = Object.create(null);
@@ -87,6 +98,7 @@ function createLiveStreamManager(options) {
             if (!Object.prototype.hasOwnProperty.call(sessions, sid)) continue;
             var session = sessions[sid];
             if (session.expiresAt <= now) {
+                stopPoller(session);
                 delete sessions[sid];
                 continue;
             }
@@ -231,6 +243,12 @@ function createLiveStreamManager(options) {
             lastPlaylist: null,
             tagsLogged: false,
             rangesLogged: false,
+            sid: sid,
+            windowAt: 0,
+            lastPlayerAt: 0,
+            pollTimer: null,
+            refreshing: false,
+            waiters: [],
             lastSeenAt: Date.now(),
             expiresAt: Date.now() + ttl * 1000
         });
@@ -264,14 +282,15 @@ function createLiveStreamManager(options) {
     // ---- Caché de segmentos y adelanto ----------------------------------------------
 
     function cacheDrop(session, url) {
-        if (!session.segmentCache[url]) return;
-        delete session.segmentCache[url];
-        var pos = session.segmentOrder.indexOf(url);
+        var key = segmentKey(url);
+        if (!session.segmentCache[key]) return;
+        delete session.segmentCache[key];
+        var pos = session.segmentOrder.indexOf(key);
         if (pos >= 0) session.segmentOrder.splice(pos, 1);
     }
 
     function cacheGet(session, url) {
-        var hit = session.segmentCache[url];
+        var hit = session.segmentCache[segmentKey(url)];
         if (!hit) return null;
         if (Date.now() - hit.at > SEGMENT_CACHE_TTL_MS) {
             cacheDrop(session, url);
@@ -282,9 +301,10 @@ function createLiveStreamManager(options) {
 
     function cachePut(session, url, buffer, contentType) {
         if (!buffer || !buffer.length || buffer.length > SEGMENT_CACHE_BYTES) return;
-        if (session.segmentCache[url]) cacheDrop(session, url);
-        session.segmentCache[url] = { buf: buffer, type: contentType || 'video/mp2t', at: Date.now() };
-        session.segmentOrder.push(url);
+        var key = segmentKey(url);
+        if (session.segmentCache[key]) cacheDrop(session, url);
+        session.segmentCache[key] = { buf: buffer, type: contentType || 'video/mp2t', at: Date.now() };
+        session.segmentOrder.push(key);
         var bytes = 0;
         for (var i = 0; i < session.segmentOrder.length; i++) {
             bytes += ((session.segmentCache[session.segmentOrder[i]] || {}).buf || { length: 0 }).length;
@@ -349,7 +369,8 @@ function createLiveStreamManager(options) {
     }
 
     function dropJob(session, url, job) {
-        if (session.segmentJobs[url] === job) delete session.segmentJobs[url];
+        var key = segmentKey(url);
+        if (session.segmentJobs[key] === job) delete session.segmentJobs[key];
     }
 
     function finishJob(session, url, job) {
@@ -357,8 +378,12 @@ function createLiveStreamManager(options) {
         job.done = true;
         job.rangeParts = null;
         dropJob(session, url, job);
-        if (job.status === 200 && !job.tooBig && job.chunks.length) {
+        var complete = !job.incomplete && (job.expectTotal <= 0 || job.total >= job.expectTotal);
+        if (job.status === 200 && complete && !job.tooBig && job.chunks.length) {
             cachePut(session, url, Buffer.concat(job.chunks), job.type);
+        } else if (job.status === 200 && !complete) {
+            logger('[live-stream] segmento incompleto: ' + job.total + '/' + job.expectTotal +
+                ' bytes; no se guarda en caché');
         }
         broadcastEnd(job);
     }
@@ -366,6 +391,7 @@ function createLiveStreamManager(options) {
     function failJob(session, url, job, status, message) {
         if (job.done) return;
         job.done = true;
+        job.rangeParts = null;
         dropJob(session, url, job);
         var list = job.subscribers;
         job.subscribers = [];
@@ -381,6 +407,7 @@ function createLiveStreamManager(options) {
     }
 
     function pushChunk(job, chunk) {
+        if (!chunk || !chunk.length) return;
         if (job.total + chunk.length <= SEGMENT_CACHE_BYTES) {
             job.chunks.push(chunk);
             job.total += chunk.length;
@@ -401,11 +428,31 @@ function createLiveStreamManager(options) {
         return !!(job.rangeParts && job.rangeNext >= job.rangeParts.length);
     }
 
-    function requestRangePart(session, url, job, index, attempt) {
-        var part = job.rangeParts && job.rangeParts[index];
-        if (!part || job.done) return;
+    function inFlightParts(job) {
+        var count = 0;
+        if (!job.rangeParts) return 0;
+        for (var i = 0; i < job.rangeParts.length; i++) {
+            if (!job.rangeParts[i].ready && job.rangeParts[i].req) count++;
+        }
+        return count;
+    }
+
+    // Un trozo del segmento en su propia conexión por rango. Si el CDN no
+    // contesta, gotea o devuelve otra cosa, se corta y se repite en otra
+    // conexión (ver partFailed): antes se daba el segmento por bueno a medias
+    // y el reproductor recibía un TS cortado (corte y pantalla negra).
+    function requestRangePart(session, url, job, part, attempt) {
+        if (!part || job.done || part.ready) return;
+        if (part.req) { try { part.req.destroy(); } catch (e) { /* nada */ } part.req = null; }
+        part.token = (part.token || 0) + 1;
+        var token = part.token;
         var parsed;
-        try { parsed = new URL(url); } catch (e) { partFailed(session, url, job, index, attempt, true); return; }
+        try {
+            parsed = new URL(url);
+        } catch (e) {
+            partFailed(session, url, job, part, attempt);
+            return;
+        }
         var transport = parsed.protocol === 'https:' ? https : http;
         var signed = liveSign.signedHeaders({ url: url, license: session.license, cdns: session.cdns }, Date.now()) || {};
         var headers = {};
@@ -413,78 +460,129 @@ function createLiveStreamManager(options) {
             if (Object.prototype.hasOwnProperty.call(signed, hk)) headers[hk] = signed[hk];
         }
         headers.Range = 'bytes=' + part.start + '-' + part.end;
-        var request = transport.request(parsed, {
-            method: 'GET',
-            headers: headers,
-            timeout: UPSTREAM_TIMEOUT_MS
-        }, function (upstream) {
-            if (Number(upstream.statusCode) !== 206) {
-                upstream.resume();
-                partFailed(session, url, job, index, attempt);
-                return;
-            }
-            var chunks = [];
-            upstream.on('data', function (chunk) { chunks.push(chunk); });
-            upstream.on('end', function () {
-                var buf = Buffer.concat(chunks);
-                if (buf.length !== part.end - part.start + 1) {
-                    partFailed(session, url, job, index, attempt, buf.length > 0);
-                    return;
-                }
+        var expected = part.end - part.start + 1;
+        var settled = false;
+        var hardTimer = null;
+        function settle(ok, buf) {
+            if (settled) return;
+            settled = true;
+            if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+            if (job.done || part.token !== token) return;
+            part.req = null;
+            if (ok && buf && buf.length === expected) {
                 part.buf = buf;
                 part.ready = true;
                 if (flushRangeParts(job)) {
                     job.rangeParts = null;
                     finishJob(session, url, job);
+                } else {
+                    pumpRangeParts(session, url, job);
                 }
-            });
-            upstream.on('error', function () { partFailed(session, url, job, index, attempt); });
+                return;
+            }
+            partFailed(session, url, job, part, attempt);
+        }
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: SEGMENT_PART_IDLE_MS
+        }, function (upstream) {
+            if (Number(upstream.statusCode) !== 206) {
+                upstream.resume();
+                settle(false, null);
+                return;
+            }
+            var chunks = [];
+            upstream.on('data', function (chunk) { chunks.push(chunk); });
+            upstream.on('end', function () { settle(true, Buffer.concat(chunks)); });
+            upstream.on('error', function () { settle(false, null); });
         });
-        request.on('timeout', function () { request.destroy(new Error('segmento timeout')); });
-        request.on('error', function () { partFailed(session, url, job, index, attempt); });
+        part.req = request;
+        hardTimer = setTimeout(function () {
+            if (settled) return;
+            request.destroy(new Error('trozo lento'));
+        }, SEGMENT_PART_DEADLINE_MS);
+        if (hardTimer.unref) hardTimer.unref();
+        request.on('timeout', function () { request.destroy(new Error('trozo timeout')); });
+        request.on('error', function () { settle(false, null); });
         request.end();
     }
 
-    function partFailed(session, url, job, index, attempt, giveUp) {
-        if (job.done) return;
-        if (!giveUp && attempt < 2) {
-            requestRangePart(session, url, job, index, attempt + 1);
+    function pumpRangeParts(session, url, job) {
+        if (job.done || !job.rangeParts) return;
+        for (var i = 0; i < job.rangeParts.length; i++) {
+            if (inFlightParts(job) >= RANGE_MAX_PARTS) break;
+            var part = job.rangeParts[i];
+            if (part.ready || part.req || part.retryTimer) continue;
+            requestRangePart(session, url, job, part, 1);
+        }
+    }
+
+    function partFailed(session, url, job, part, attempt) {
+        if (job.done || !job.rangeParts || part.ready) return;
+        var index = job.rangeParts.indexOf(part);
+        if (index < 0) return;
+        part.req = null;
+        if (Date.now() - job.startedAt > SEGMENT_JOB_DEADLINE_MS) {
+            job.incomplete = true;
+            job.rangeParts = null;
+            finishJob(session, url, job);
             return;
         }
-        // Sin esa parte el segmento quedaría incompleto: se cierra el trabajo.
+        var size = part.end - part.start + 1;
+        if (size > SEGMENT_SPLIT_BYTES && attempt >= 2) {
+            // Un trozo grande que ya falló se parte en dos mitades: el CDN va
+            // bien en trozos pequeños y así no se atora todo el segmento.
+            var mid = part.start + Math.floor(size / 2) - 1;
+            job.rangeParts.splice(index, 1,
+                { start: part.start, end: mid, buf: null, ready: false, req: null, retryTimer: null, token: 0 },
+                { start: mid + 1, end: part.end, buf: null, ready: false, req: null, retryTimer: null, token: 0 });
+            pumpRangeParts(session, url, job);
+            return;
+        }
+        if (attempt < SEGMENT_PART_ATTEMPTS) {
+            var delay = Math.min(400, 80 * attempt);
+            part.retryTimer = setTimeout(function () {
+                part.retryTimer = null;
+                if (!job.done) requestRangePart(session, url, job, part, attempt + 1);
+            }, delay);
+            if (part.retryTimer.unref) part.retryTimer.unref();
+            return;
+        }
+        job.incomplete = true;
         job.rangeParts = null;
         finishJob(session, url, job);
     }
 
-    // El CDN a veces entrega un segmento muy lento por conexión. Tras la
-    // primera petición por rangos (que además revela el tamaño total) los
-    // bytes restantes se piden en paralelo y se emiten en orden.
+    // El CDN entrega los segmentos a trompicones por conexión (se han visto
+    // 50 s para 2 MB en un GET normal y 1.4 s por rangos en paralelo). Tras la
+    // sonda que revela el tamaño total, el resto se pide en trozos de ~384 KiB,
+    // hasta RANGE_MAX_PARTS conexiones a la vez, y se emite en orden.
     function startRangeParts(session, url, job, offset, total) {
         var remaining = total - offset;
         if (!(remaining > 0)) { finishJob(session, url, job); return; }
-        var count = Math.min(RANGE_MAX_PARTS - 1, Math.max(1, Math.ceil(remaining / RANGE_PART_BYTES)));
+        var count = Math.max(1, Math.ceil(remaining / RANGE_PART_BYTES));
         var size = Math.ceil(remaining / count);
         var parts = [];
         var cursor = offset;
-        for (var i = 0; i < count; i++) {
+        for (var i = 0; i < count && cursor < total; i++) {
             var start = cursor;
             var end = Math.min(total - 1, start + size - 1);
             cursor = end + 1;
-            parts.push({ start: start, end: end, buf: null, ready: false });
+            parts.push({ start: start, end: end, buf: null, ready: false, req: null, retryTimer: null, token: 0 });
         }
         job.rangeParts = parts;
         job.rangeNext = 0;
         if (!session.rangesLogged) {
             session.rangesLogged = true;
             logger('[live-stream] segmento por rangos: ' + parts.length +
-                ' conexiones en paralelo (total ' + total + ' bytes)');
+                ' trozos en hasta ' + RANGE_MAX_PARTS + ' conexiones (total ' + total + ' bytes)');
         }
-        for (var p = 0; p < parts.length; p++) {
-            requestRangePart(session, url, job, p, 1);
-        }
+        pumpRangeParts(session, url, job);
     }
 
     function requestJob(session, url, job, headers, targetUrl, depth) {
+        if (job.done) return;
         var parsed;
         try {
             parsed = new URL(targetUrl);
@@ -492,6 +590,8 @@ function createLiveStreamManager(options) {
             failJob(session, url, job, 500, 'URL de segmento no válida');
             return;
         }
+        var isProbe = depth === 0;
+        if (isProbe) job.probeAttempts = (job.probeAttempts || 0) + 1;
         var transport = parsed.protocol === 'https:' ? https : http;
         var requestHeaders = {};
         for (var hk2 in headers) {
@@ -499,15 +599,34 @@ function createLiveStreamManager(options) {
         }
         // La primera petición pide sólo el primer trozo: si el CDN contesta
         // 206 con el total, el resto se baja en paralelo (ver startRangeParts).
-        if (depth === 0) requestHeaders.Range = 'bytes=0-' + (RANGE_FIRST_BYTES - 1);
+        if (isProbe) requestHeaders.Range = 'bytes=0-' + (RANGE_FIRST_BYTES - 1);
+        var probeTimer = null;
+        var responded = false;
+        var moved = false;
+        var streamDone = false;
+        function clearProbe() {
+            if (probeTimer) { clearTimeout(probeTimer); probeTimer = null; }
+        }
+        function retryProbe() {
+            if (job.done) return;
+            if ((job.probeAttempts || 0) >= 3) return;
+            var wait = setTimeout(function () {
+                clearProbe();
+                if (!job.done) requestJob(session, url, job, headers, targetUrl, depth);
+            }, 120);
+            if (wait.unref) wait.unref();
+        }
         var request = transport.request(parsed, {
             method: 'GET',
             headers: requestHeaders,
             timeout: UPSTREAM_TIMEOUT_MS
         }, function (upstream) {
+            clearProbe();
+            responded = true;
             var location = upstream.headers.location;
             if (String(upstream.statusCode).charAt(0) === '3' && location && depth < MAX_REDIRECTS) {
                 upstream.resume();
+                moved = true;
                 var absolute = absoluteUrl(location, targetUrl);
                 var nextAuthority = absolute ? liveSign.normalizeAuthority(liveSign.authorityOf(absolute)) : '';
                 if (nextAuthority && session.allowedHosts[nextAuthority] === true) {
@@ -519,9 +638,17 @@ function createLiveStreamManager(options) {
             }
             var status = Number(upstream.statusCode) || 502;
             if (status !== 200 && status !== 206) {
+                moved = true;
                 upstream.resume();
-                upstream.on('end', function () { failJob(session, url, job, status, 'el CDN respondió ' + status); });
-                upstream.on('error', function () { failJob(session, url, job, status, 'el CDN respondió ' + status); });
+                var badDone = false;
+                var onBad = function () {
+                    if (badDone || job.done) return;
+                    badDone = true;
+                    if (isProbe && job.total === 0 && (job.probeAttempts || 0) < 3) { retryProbe(); return; }
+                    failJob(session, url, job, status, 'el CDN respondió ' + status);
+                };
+                upstream.on('end', onBad);
+                upstream.on('error', onBad);
                 return;
             }
             var rangeTotal = 0;
@@ -536,10 +663,37 @@ function createLiveStreamManager(options) {
                 broadcastHead(job);
             }
             if (partial) {
+                job.expectTotal = rangeTotal;
                 var firstChunks = [];
+                var firstDone = false;
+                function firstFailed() {
+                    if (firstDone || job.done) return;
+                    firstDone = true;
+                    if (job.total === 0 && (job.probeAttempts || 0) < 3) {
+                        clearProbe();
+                        requestJob(session, url, job, headers, targetUrl, depth);
+                        return;
+                    }
+                    job.incomplete = true;
+                    job.rangeParts = null;
+                    finishJob(session, url, job);
+                }
                 upstream.on('data', function (chunk) { firstChunks.push(chunk); });
                 upstream.on('end', function () {
+                    if (firstDone || job.done) return;
+                    firstDone = true;
+                    clearProbe();
                     var firstBuf = Buffer.concat(firstChunks);
+                    if (firstBuf.length > rangeTotal) firstBuf = firstBuf.slice(0, rangeTotal);
+                    if (!firstBuf.length) {
+                        if ((job.probeAttempts || 0) < 3) {
+                            requestJob(session, url, job, headers, targetUrl, depth);
+                            return;
+                        }
+                        job.incomplete = true;
+                        finishJob(session, url, job);
+                        return;
+                    }
                     pushChunk(job, firstBuf);
                     if (firstBuf.length >= rangeTotal) {
                         finishJob(session, url, job);
@@ -547,21 +701,51 @@ function createLiveStreamManager(options) {
                     }
                     startRangeParts(session, url, job, firstBuf.length, rangeTotal);
                 });
-                upstream.on('error', function () { finishJob(session, url, job); });
+                upstream.on('error', firstFailed);
+                upstream.on('aborted', firstFailed);
                 return;
             }
             upstream.on('data', function (chunk) { pushChunk(job, chunk); });
-            upstream.on('end', function () { finishJob(session, url, job); });
-            upstream.on('error', function () { finishJob(session, url, job); });
+            upstream.on('end', function () {
+                if (streamDone || job.done) return;
+                streamDone = true;
+                finishJob(session, url, job);
+            });
+            upstream.on('error', function () {
+                if (streamDone || job.done) return;
+                streamDone = true;
+                job.incomplete = true;
+                finishJob(session, url, job);
+            });
         });
+        if (isProbe) {
+            // La sonda no puede quedarse colgada: si el CDN gotea, se corta y se repite.
+            probeTimer = setTimeout(function () {
+                if (responded || job.done || job.total > 0) return;
+                try { request.destroy(new Error('sonda lenta')); } catch (e) { /* nada */ }
+            }, SEGMENT_PART_DEADLINE_MS);
+            if (probeTimer.unref) probeTimer.unref();
+        }
         request.on('timeout', function () {
             request.destroy(new Error('segmento timeout'));
         });
         request.on('error', function (error) {
+            if (responded || job.done) return;
+            clearProbe();
+            if (isProbe && job.total === 0) {
+                moved = true;
+                if ((job.probeAttempts || 0) < 3) { retryProbe(); return; }
+                failJob(session, url, job, 502,
+                    'el servidor de vivo no respondió: ' + (error && error.message ? error.message : 'error'));
+                return;
+            }
             if (!job.headed) {
+                moved = true;
                 failJob(session, url, job, 502,
                     'el servidor de vivo no respondió: ' + (error && error.message ? error.message : 'error'));
             } else {
+                moved = true;
+                job.incomplete = true;
                 finishJob(session, url, job);
             }
         });
@@ -569,23 +753,28 @@ function createLiveStreamManager(options) {
     }
 
     function startSegmentJob(session, url, headers) {
-        var existing = session.segmentJobs[url];
+        var key = segmentKey(url);
+        var existing = session.segmentJobs[key];
         if (existing) return existing;
         var job = {
             url: url,
             status: 0,
             type: 'video/mp2t',
             length: 0,
+            expectTotal: 0,
             chunks: [],
             total: 0,
             tooBig: false,
+            incomplete: false,
             subscribers: [],
             headed: false,
             done: false,
             rangeParts: null,
-            rangeNext: 0
+            rangeNext: 0,
+            probeAttempts: 0,
+            startedAt: Date.now()
         };
-        session.segmentJobs[url] = job;
+        session.segmentJobs[key] = job;
         requestJob(session, url, job, headers, url, 0);
         return job;
     }
@@ -622,7 +811,7 @@ function createLiveStreamManager(options) {
     // reproductor luego lo recibe al instante y el CDN lento deja de vaciar
     // el búfer (cortes y pantallas negras).
     function prefetchSegment(session, url) {
-        if (!url || cacheGet(session, url) || session.segmentJobs[url]) return;
+        if (!url || cacheGet(session, url) || session.segmentJobs[segmentKey(url)]) return;
         if (activeJobs(session) >= MAX_SEGMENT_JOBS) return;
         var headers = liveSign.signedHeaders({ url: url, license: session.license, cdns: session.cdns }, Date.now());
         if (!headers) return;
@@ -636,15 +825,185 @@ function createLiveStreamManager(options) {
         }
     }
 
-    // ---- GET /playlist.m3u8 ---------------------------------------------------------
+﻿    // ---- GET /playlist.m3u8 ---------------------------------------------------------
 
-    // El portal lista varios CDN y no todos sirven todos los canales (alguno
-    // responde 404 mientras otro entrega el manifiesto). Se prueban en orden
-    // del portal y se queda el primero que devuelva un HLS real. Nunca se
-    // registra el host ni la URL firmada; solo el ordinal y el estado.
     function playlistUpstreamUrl(cdn, playCode) {
         var scheme = cdn && cdn.scheme === 'https' ? 'https' : 'http';
         return scheme + '://' + cdn.host + '/live/' + encodeURIComponent(playCode) + '.m3u8';
+    }
+
+    function sendPlaylist(res, body) {
+        res.writeHead(200, {
+            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+            'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+            'Cache-Control': 'no-store'
+        });
+        res.end(body);
+    }
+
+    // Pide el manifiesto a un CDN concreto. {cdn, status, text}; text vacío si
+    // el CDN contestó algo que no es HLS.
+    function fetchPlaylistFrom(cdn, targetUrl, license, timeoutMs, cb) {
+        var headers = liveSign.signedHeaders({ url: targetUrl, license: license, cdns: [cdn] }, Date.now());
+        var parsed = null;
+        if (headers) { try { parsed = new URL(targetUrl); } catch (e) { parsed = null; } }
+        if (!headers || !parsed) { cb({ cdn: cdn, status: 0, text: '' }); return; }
+        var transport = parsed.protocol === 'https:' ? https : http;
+        var done = false;
+        function finish(result) { if (done) return; done = true; cb(result); }
+        var request = transport.request(parsed, {
+            method: 'GET',
+            headers: headers,
+            timeout: timeoutMs
+        }, function (upstream) {
+            var status = Number(upstream.statusCode) || 0;
+            if (String(upstream.statusCode).charAt(0) !== '2') {
+                upstream.resume();
+                upstream.on('end', function () { finish({ cdn: cdn, status: status, text: '' }); });
+                upstream.on('error', function () { finish({ cdn: cdn, status: status, text: '' }); });
+                return;
+            }
+            var chunks = [];
+            var total = 0;
+            upstream.on('data', function (chunk) {
+                total += chunk.length;
+                if (chunks.length < 64 && total <= 2 * 1024 * 1024) chunks.push(chunk);
+            });
+            upstream.on('end', function () {
+                var text = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+                finish({ cdn: cdn, status: status, text: /^\s*#EXTM3U/.test(text) ? text : '' });
+            });
+            upstream.on('error', function () { finish({ cdn: cdn, status: 0, text: '' }); });
+        });
+        request.on('timeout', function () { request.destroy(new Error('playlist timeout')); });
+        request.on('error', function () { finish({ cdn: cdn, status: 0, text: '' }); });
+        request.end();
+    }
+
+    // Refresca la ventana propia. Con un CDN preferido ya conocido se le
+    // pregunta primero a él; si falla (409/404/sin respuesta) los demás se
+    // preguntan a la vez y gana el primero que devuelva HLS. Antes se probaban
+    // en fila y cada 409/404 sumaba segundos hasta dejar al reproductor sin
+    // playlist. Si al final no hay señal, se sirve el último playlist bueno
+    // (playlistStaleMs) para que el reproductor siga tirando de la caché.
+    function refreshPlaylist(sid, session, done) {
+        session.waiters.push(done);
+        if (session.refreshing) return;
+        session.refreshing = true;
+        var settled = false;
+        var startedAt = Date.now();
+        var lastStatus = 0;
+        var deadline = null;
+
+        function deliver(err, body) {
+            if (settled) return;
+            settled = true;
+            session.refreshing = false;
+            if (deadline) { clearTimeout(deadline); deadline = null; }
+            var list = session.waiters;
+            session.waiters = [];
+            for (var i = 0; i < list.length; i++) {
+                try { list[i](err, body); } catch (e) { /* nada */ }
+            }
+        }
+
+        function giveUp() {
+            if (settled) return;
+            var stale = session.lastPlaylist;
+            if (stale && Date.now() - stale.at <= playlistStaleMs) {
+                deliver(null, stale.body);
+                return;
+            }
+            session.preferredCdn = -1;
+            deliver(lastStatus || 502, null);
+        }
+
+        function succeed(win) {
+            if (settled) return;
+            var slot = session.cdns.indexOf(win.cdn);
+            if (slot >= 0) session.preferredCdn = slot;
+            var body = buildLivePlaylist(sid, session, win.url, win.text, slot);
+            session.lastPlaylist = { body: body, at: Date.now() };
+            session.windowAt = Date.now();
+            prefetchWindow(session);
+            deliver(null, body);
+        }
+
+        var order = [];
+        for (var oi = 0; oi < session.cdns.length; oi++) order.push(oi);
+        if (session.preferredCdn > 0 && session.preferredCdn < order.length) {
+            order.unshift(order.splice(session.preferredCdn, 1)[0]);
+        }
+
+        function ask(slots, onAllFailed) {
+            var pending = slots.length;
+            if (!pending) { onAllFailed(); return; }
+            for (var si = 0; si < slots.length; si++) {
+                (function (slot) {
+                    var cdn = session.cdns[slot];
+                    var targetUrl = playlistUpstreamUrl(cdn, session.playCode);
+                    fetchPlaylistFrom(cdn, targetUrl, session.license, PLAYLIST_TIMEOUT_MS, function (result) {
+                        if (settled) return;
+                        if (result.status === 200 && result.text) {
+                            succeed({ cdn: cdn, url: targetUrl, text: result.text });
+                            return;
+                        }
+                        if (result.status) lastStatus = result.status;
+                        if (--pending > 0) return;
+                        onAllFailed();
+                    });
+                })(slots[si]);
+            }
+        }
+
+        function round(attempt) {
+            var retryOrGiveUp = function () {
+                if (settled) return;
+                if (attempt < 1 && Date.now() - startedAt < playlistDeadlineMs - 1500) {
+                    var wait = setTimeout(function () { if (!settled) round(attempt + 1); }, 180);
+                    if (wait.unref) wait.unref();
+                    return;
+                }
+                logger('[live-stream] playlist sin señal en los CDN (último estado ' +
+                    (lastStatus || 'sin respuesta') + ')');
+                giveUp();
+            };
+            if (attempt === 0 && session.preferredCdn >= 0 && order.length > 1) {
+                ask([order[0]], function () {
+                    if (!settled) ask(order.slice(1), retryOrGiveUp);
+                });
+            } else {
+                ask(order.slice(), retryOrGiveUp);
+            }
+        }
+
+        deadline = setTimeout(giveUp, playlistDeadlineMs);
+        if (deadline.unref) deadline.unref();
+        round(0);
+    }
+
+    function stopPoller(session) {
+        if (session.pollTimer) {
+            clearInterval(session.pollTimer);
+            session.pollTimer = null;
+        }
+    }
+
+    // Mientras alguien mira el canal se refresca la ventana y se adelantan los
+    // segmentos en segundo plano, aunque el reproductor no pida el playlist en
+    // ese instante. Si nadie pide nada en pollIdleMs, se apaga solo.
+    function ensurePoller(session) {
+        if (session.pollTimer || !session.sid) return;
+        session.pollTimer = setInterval(function () {
+            if (!session.lastPlayerAt || Date.now() - session.lastPlayerAt > pollIdleMs) {
+                stopPoller(session);
+                return;
+            }
+            if (session.refreshing) return;
+            if (Date.now() - session.windowAt < pollIntervalMs - 400) return;
+            refreshPlaylist(session.sid, session, function () {});
+        }, Math.max(400, Math.floor(pollIntervalMs / 2)));
+        if (session.pollTimer.unref) session.pollTimer.unref();
     }
 
     function servePlaylist(sid, res) {
@@ -654,135 +1013,33 @@ function createLiveStreamManager(options) {
             res.end('sesión de reproducción finalizada; vuelve a abrir el canal');
             return;
         }
-        // El CDN que ya sirvio esta sesion va primero: los demas del portal
-        // pueden responder 404 en cada refresco y solo suman demora.
-        var order = [];
-        for (var oi = 0; oi < session.cdns.length; oi++) order.push({ cdn: session.cdns[oi], ordinal: oi + 1 });
-        if (session.preferredCdn > 0 && session.preferredCdn < order.length) {
-            order.unshift(order.splice(session.preferredCdn, 1)[0]);
-        }
-        var index = 0;
-        var lastStatus = 0;
-        var startedAt = Date.now();
-
-        function finishError(status) {
-            if (res.headersSent) return;
-            // Si el CDN dejó de contestar un momento, se sigue sirviendo el
-            // último playlist bueno: la ventana y los segmentos ya están en
-            // caché y el reproductor no ve un 502 ni se queda en negro.
-            var stale = session.lastPlaylist;
-            if (stale && Date.now() - stale.at <= playlistStaleMs) {
-                res.writeHead(200, {
-                    'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-                    'Content-Length': String(Buffer.byteLength(stale.body, 'utf8')),
-                    'Cache-Control': 'no-store'
-                });
-                res.end(stale.body);
-                return;
+        session.lastPlayerAt = Date.now();
+        ensurePoller(session);
+        var fresh = session.lastPlaylist && Date.now() - session.lastPlaylist.at <= playlistFreshMs;
+        if (fresh) {
+            sendPlaylist(res, session.lastPlaylist.body);
+            if (!session.refreshing && Date.now() - session.windowAt >= pollIntervalMs) {
+                refreshPlaylist(sid, session, function () {});
             }
-            res.writeHead(status || 502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-            res.end(lastStatus
-                ? 'la señal respondió ' + lastStatus + ' en los servidores del canal'
+            return;
+        }
+        refreshPlaylist(sid, session, function (err, body) {
+            if (res.headersSent) return;
+            if (body) { sendPlaylist(res, body); return; }
+            var status = typeof err === 'number' && err >= 400 && err < 500 ? err : 502;
+            res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(status >= 400 && status < 500
+                ? 'la señal respondió ' + status + ' en los servidores del canal'
                 : 'el servidor de vivo no respondió');
-        }
-
-        function attempt() {
-            if (res.headersSent) return;
-            // Con un playlist de respaldo reciente no se espera a todos los CDN:
-            // se sirve el respaldo en cuanto pasa el margen corto.
-            var staleReady = !!(session.lastPlaylist &&
-                Date.now() - session.lastPlaylist.at <= playlistStaleMs);
-            var budget = staleReady ? Math.min(playlistDeadlineMs, 3500) : playlistDeadlineMs;
-            if (index >= order.length || Date.now() - startedAt > budget) {
-                if (!staleReady) session.preferredCdn = -1;
-                finishError(index > 0 ? 404 : 502);
-                return;
-            }
-            var entry = order[index++];
-            var ordinal = entry.ordinal;
-            var cdn = entry.cdn;
-            var targetUrl = playlistUpstreamUrl(cdn, session.playCode);
-            var headers = liveSign.signedHeaders({
-                url: targetUrl,
-                license: session.license,
-                cdns: [cdn]
-            }, Date.now());
-            if (!headers) {
-                attempt();
-                return;
-            }
-            var parsed;
-            try {
-                parsed = new URL(targetUrl);
-            } catch (e) {
-                attempt();
-                return;
-            }
-            var transport = parsed.protocol === 'https:' ? https : http;
-            var request = transport.request(parsed, {
-                method: 'GET',
-                headers: headers,
-                timeout: PLAYLIST_TIMEOUT_MS
-            }, function (upstream) {
-                if (String(upstream.statusCode).charAt(0) !== '2') {
-                    lastStatus = Number(upstream.statusCode) || lastStatus;
-                    upstream.resume();
-                    logger('[live-stream] playlist CDN #' + ordinal + ' respondió ' +
-                        upstream.statusCode + '; se prueba el siguiente');
-                    attempt();
-                    return;
-                }
-                var chunks = [];
-                var total = 0;
-                upstream.on('data', function (chunk) {
-                    total += chunk.length;
-                    if (chunks.length < 64 && total <= 2 * 1024 * 1024) chunks.push(chunk);
-                });
-                upstream.on('error', function () {
-                    if (!res.headersSent) attempt();
-                });
-                upstream.on('end', function () {
-                    if (res.headersSent) return;
-                    var playlist = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
-                    if (!/^\s*#EXTM3U/.test(playlist)) {
-                        logger('[live-stream] playlist CDN #' + ordinal +
-                            ' no era un manifiesto HLS; se prueba el siguiente');
-                        attempt();
-                        return;
-                    }
-                    var slot = session.cdns.indexOf(cdn);
-                    if (slot >= 0) session.preferredCdn = slot;
-                    var body = buildLivePlaylist(sid, session, targetUrl, playlist, slot);
-                    session.lastPlaylist = { body: body, at: Date.now() };
-                    prefetchWindow(session);
-                    res.writeHead(200, {
-                        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-                        'Content-Length': String(Buffer.byteLength(body, 'utf8')),
-                        'Cache-Control': 'no-store'
-                    });
-                    res.end(body);
-                });
-            });
-            request.on('timeout', function () {
-                request.destroy(new Error('playlist timeout'));
-            });
-            request.on('error', function () {
-                logger('[live-stream] playlist CDN #' + ordinal +
-                    ' sin respuesta; se prueba el siguiente');
-                attempt();
-            });
-            request.end();
-        }
-
-        attempt();
+        });
     }
+
 
     function segmentKey(url) {
         var raw = String(url || '').split('#')[0];
         var q = raw.indexOf('?');
         var path = q >= 0 ? raw.slice(0, q) : raw;
-        var name = path.slice(path.lastIndexOf('/') + 1) || path;
-        return q >= 0 ? name + raw.slice(q) : name;
+        return path.slice(path.lastIndexOf('/') + 1) || path;
     }
 
     function approveHost(session, url) {
@@ -881,7 +1138,14 @@ function createLiveStreamManager(options) {
             listed[seg.key] = true;
             var seen = false;
             for (var w = 0; w < window.length; w++) {
-                if (window[w].key === seg.key) { seen = true; window[w].listedAt = now; break; }
+                if (window[w].key === seg.key) {
+                    seen = true;
+                    window[w].listedAt = now;
+                    // El CDN re-firma la URL en cada refresco: se guarda la más
+                    // reciente para pedir el segmento si hace falta.
+                    if (seg.url) window[w].url = seg.url;
+                    break;
+                }
             }
             if (seen) continue;
             // Las etiquetas «pegajosas» (#EXT-X-KEY, #EXT-X-MAP...) se heredan
@@ -1082,6 +1346,7 @@ function createLiveStreamManager(options) {
             res.end('host fuera de la sesión de reproducción');
             return;
         }
+        session.lastPlayerAt = Date.now();
         var cached = cacheGet(session, targetUrl);
         if (cached) {
             res.writeHead(200, {
@@ -1092,7 +1357,8 @@ function createLiveStreamManager(options) {
             res.end(cached.buf);
             return;
         }
-        var job = session.segmentJobs[targetUrl];
+        var job = session.segmentJobs[segmentKey(targetUrl)];
+        if (job && job.done) job = null;
         if (!job) {
             var headers = signForUrl(sid, targetUrl, Date.now());
             if (!headers) {
