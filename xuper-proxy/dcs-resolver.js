@@ -377,6 +377,25 @@ function createDcsResolver(options) {
         });
     }
 
+    // Fuerza un handshake nuevo ignorando la caché y el enfriamiento de
+    // fallos: lo usa portal-agent.js cuando el host publicado deja de
+    // responder o toca revalidar el par.
+    function refresh() {
+        cache = { pair: cache.pair, source: cache.source, updatedAt: 0 };
+        lastFailureAt = 0;
+        return resolveFresh().then(function () { return current(); });
+    }
+
+    // Último par resuelto disponible sin tocar la red.
+    function current() {
+        var pair = cache.pair || fixedPair();
+        return {
+            main: pair.main,
+            backup: pair.backup && pair.backup !== pair.main ? pair.backup : '',
+            source: cache.pair ? cache.source : 'fixed'
+        };
+    }
+
     function stop() {
         // The resolution is lazy (on demand) so there is nothing scheduled to
         // cancel; the hook exists to be future-proof and symmetric with the
@@ -385,6 +404,8 @@ function createDcsResolver(options) {
 
     return {
         resolve: resolve,
+        refresh: refresh,
+        current: current,
         stop: stop,
         // Test hooks.
         _state: function () {

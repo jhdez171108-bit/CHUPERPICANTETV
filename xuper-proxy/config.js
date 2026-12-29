@@ -157,7 +157,9 @@ var DEFAULTS = {
     // objetivo por defecto, el handshake queda activado por defecto; los
     // operadores pueden desactivarlo con XUPER_PROXY_DCS_ENABLED=false.
     dcsEnabled: true,
-    dcsRefreshMs: 15 * 60 * 1000
+    // El par DCS se revalida cada 3 min: si Xuper muda de servidores el
+    // addon los adopta solo, sin reiniciar (portal-agent.js).
+    dcsRefreshMs: 3 * 60 * 1000
 };
 
 function parseBooleanEnv(value, fallback) {

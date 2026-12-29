@@ -32,6 +32,7 @@ var vodCatalogModule = require('./vod-catalog');
 var liveLicenseModule = require('./live-license');
 var vodPlayModule = require('./vod-play');
 var imageCacheModule = require('./image-cache');
+var portalAgentModule = require('./portal-agent');
 
 var config = backendConfig.loadFromEnvironment(process.env);
 config.staticRoot = path.resolve(
@@ -69,6 +70,31 @@ var dcsResolver = config.dcsEnabled
     })
     : null;
 
+// Snapshot de hosts de portal compartido por todos los módulos (vivo, VOD,
+// catálogo y CDN). Lo mantiene al día portal-agent.js: refresco DCS periódico
+// + sondeo del host publicado. Los módulos lo leen de forma síncrona y nunca
+// hacen su propio handshake.
+var portalHosts = {
+    main: config.portals.main,
+    backup: config.portals.backup || '',
+    source: 'fixed'
+};
+function getPortalHosts() { return portalHosts; }
+
+var portalAgent = null;
+if (dcsResolver) {
+    portalAgent = portalAgentModule.createPortalAgent({
+        refresh: function () { return dcsResolver.refresh(); },
+        current: function () { return dcsResolver.current(); },
+        snapshot: portalHosts,
+        refreshMs: config.dcsRefreshMs,
+        probeMs: 30000,
+        httpProbeMs: 60000,
+        logger: function (line) { process.stdout.write(line + '\n'); }
+    });
+    portalAgent.start();
+}
+
 var proxy = proxyModule.createPortalCoreProxy(config, function (entry) {
     // An intentionally minimal, credential-free access log: route, upstream
     // slot, chain source, HTTP status, duration and size. Bodies and header
@@ -81,12 +107,15 @@ var proxy = proxyModule.createPortalCoreProxy(config, function (entry) {
     if (entry.bytes !== undefined) line += ' bytes=' + entry.bytes;
     if (entry.error) line += ' error=' + entry.error;
     process.stdout.write(line + '\n');
+    // El portal no contestó (status 0 = red o tiempo agotado): el agente lo
+    // cuenta y, si se repite, rehace el DCS para enganchar el servidor nuevo.
+    if (portalAgent && entry.status === 0) {
+        portalAgent.noteFailure('peticiones al portal sin respuesta');
+    }
 }, {
     // The proxy asks the server for the attempt chain on every request; the
     // resolver caches internally, so DCS freshness is bounded by its TTL.
-    getPortalHosts: dcsResolver
-        ? function () { return dcsResolver.resolve(); }
-        : null
+    getPortalHosts: dcsResolver ? getPortalHosts : null
 });
 
 // Capa de datos locales: sirve sesión + catálogo TV real capturado del APK
@@ -109,9 +138,7 @@ var localPortalEnabled = parseFlag(process.env.XUPER_PROXY_LOCAL_PORTAL, true);
 var cdnRefresher = null;
 if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_CDN_REFRESH, true)) {
     cdnRefresher = cdnRefreshModule.createCdnRefresher({
-        getPortalHosts: dcsResolver
-            ? function () { return dcsResolver.resolve(); }
-            : null,
+        getPortalHosts: dcsResolver ? getPortalHosts : null,
         logger: function (line) {
             process.stdout.write(line + '\n');
         }
@@ -127,9 +154,7 @@ if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_CDN_REFRESH, true)) 
 var vodCatalog = null;
 if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_VOD_REFRESH, true)) {
     vodCatalog = vodCatalogModule.createVodCatalog({
-        getPortalHosts: dcsResolver
-            ? function () { return dcsResolver.resolve(); }
-            : null,
+        getPortalHosts: dcsResolver ? getPortalHosts : null,
         logger: function (line) {
             process.stdout.write(line + '\n');
         }
@@ -145,9 +170,7 @@ if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_VOD_REFRESH, true)) 
 var liveLicense = null;
 if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_LIVE_REFRESH, true)) {
     liveLicense = liveLicenseModule.createLiveLicense({
-        getPortalHosts: dcsResolver
-            ? function () { return dcsResolver.resolve(); }
-            : null,
+        getPortalHosts: dcsResolver ? getPortalHosts : null,
         logger: function (line) {
             process.stdout.write(line + '\n');
         }
@@ -163,9 +186,7 @@ if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_LIVE_REFRESH, true))
 var vodPlay = null;
 if (localPortalEnabled && parseFlag(process.env.XUPER_PROXY_VOD_PLAY_REFRESH, true)) {
     vodPlay = vodPlayModule.createVodPlay({
-        getPortalHosts: dcsResolver
-            ? function () { return dcsResolver.resolve(); }
-            : null,
+        getPortalHosts: dcsResolver ? getPortalHosts : null,
         logger: function (line) {
             process.stdout.write(line + '\n');
         }
@@ -312,6 +333,7 @@ server.listen(config.port, config.bindAddress, function () {
 });
 
 process.on('SIGINT', function () {
+    if (portalAgent) portalAgent.stop();
     if (dcsResolver) dcsResolver.stop();
     if (cdnRefresher) cdnRefresher.stop();
     if (vodCatalog) vodCatalog.stop();
