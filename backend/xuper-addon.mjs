@@ -37,7 +37,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.12';
+const ADDON_VERSION = '2.0.13';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const LIVE_CATEGORY_PREFIX = LIVE_CATALOG_ID + '_';
 const PREFIX_LIVE = 'chuperpicante_';
@@ -490,9 +490,29 @@ async function resolveSeriesEpisode(contentId, seasonNumber, episodeNo) {
 /* ------------------------------------------------------------------ */
 
 let manifestCache = { base: '', manifest: null, expiresAt: 0 };
+let manifestRefreshing = null;
+
+// El manifest no espera al portal: si el guardado vencio se entrega al
+// instante y se renueva por detras. El portal de Xuper a veces tarda 30-45 s y
+// los reproductores cortaban la peticion (el watchdog reiniciaba el addon).
+function buildManifestFresh(base) {
+  if (!manifestRefreshing) {
+    manifestRefreshing = composeManifest(base).finally(() => { manifestRefreshing = null; });
+  }
+  return manifestRefreshing;
+}
 
 async function buildManifest(base) {
-  if (manifestCache.manifest && manifestCache.base === base && manifestCache.expiresAt > Date.now()) return manifestCache.manifest;
+  const hit = manifestCache.manifest && manifestCache.base === base ? manifestCache : null;
+  if (hit && hit.expiresAt > Date.now()) return hit.manifest;
+  if (hit) {
+    buildManifestFresh(base).catch(() => {});
+    return hit.manifest;
+  }
+  return buildManifestFresh(base);
+}
+
+async function composeManifest(base) {
   const vodCatalogs = await Promise.all(VOD_CATALOGS.map(async def => {
     const genres = await genresForTab(def.tab);
     const extra = [];

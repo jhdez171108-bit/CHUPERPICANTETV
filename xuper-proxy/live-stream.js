@@ -460,6 +460,7 @@ function createLiveStreamManager(options) {
             if (Object.prototype.hasOwnProperty.call(signed, hk)) headers[hk] = signed[hk];
         }
         headers.Range = 'bytes=' + part.start + '-' + part.end;
+        part.lastStatus = 'sin respuesta';
         var expected = part.end - part.start + 1;
         var settled = false;
         var hardTimer = null;
@@ -488,13 +489,18 @@ function createLiveStreamManager(options) {
             timeout: SEGMENT_PART_IDLE_MS
         }, function (upstream) {
             if (Number(upstream.statusCode) !== 206) {
+                part.lastStatus = 'CDN ' + upstream.statusCode;
                 upstream.resume();
                 settle(false, null);
                 return;
             }
             var chunks = [];
             upstream.on('data', function (chunk) { chunks.push(chunk); });
-            upstream.on('end', function () { settle(true, Buffer.concat(chunks)); });
+            upstream.on('end', function () {
+                var got = Buffer.concat(chunks);
+                if (got.length !== expected) part.lastStatus = 'CDN 206 con ' + got.length + ' de ' + expected + ' bytes';
+                settle(true, got);
+            });
             upstream.on('error', function () { settle(false, null); });
         });
         part.req = request;
@@ -549,6 +555,8 @@ function createLiveStreamManager(options) {
             if (part.retryTimer.unref) part.retryTimer.unref();
             return;
         }
+        logger('[live-stream] trozo de ' + size + ' B sin completar tras ' + attempt +
+            ' intentos (' + (part.lastStatus || 'sin respuesta') + '); segmento incompleto');
         job.incomplete = true;
         job.rangeParts = null;
         finishJob(session, url, job);

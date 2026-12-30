@@ -92,6 +92,16 @@ Como reprobar:
 - En el VPS: `/tmp/livediag.mjs <code> 50` (playlist directa a cada CDN) y `/tmp/segdiag.mjs <code>` (GET completo vs rangos). Codigos de canal en `/catalog/tv/chuperpicantetv_live.json` (el id quita `chuperpicante_`).
 - Respaldos: `/opt/chuperpicantetv/xuper-proxy.bak-20261229-livefix` y `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261229-livefix`.
 
+### 3.2 Watchdog y manifest (30-dic-2026, addon 2.0.13)
+
+- **El "bot" que vigila** es `/usr/local/bin/chuper-addon-watchdog.sh` (cron de root cada minuto; copia en `scripts/chuper-addon-watchdog.sh`). Log: `/var/log/chuper-watchdog.log` (linea `ok pid=... rss=...` cada 10 min, y `addon sin respuesta; reiniciando` cuando reinicia).
+- **Sintoma:** "no anda Xuper" a ratos. No era el portal caido: el watchdog revisaba `/manifest.json`, que depende del portal de Xuper; con el portal tardando 30-45 s (visto `manifest.json rt=44.78` en `/var/log/nginx/chuper-timing.log` a las 01:46 UTC del 30-dic) el watchdog reiniciaba el addon sin necesidad (00:48:39 y 01:46:37 UTC) y durante el reinicio Tavo TV no recibe nada. En esa misma racha (00:22-00:48 y 01:40-01:46 UTC) hubo 133 `segmento incompleto` (solo la sonda de 262144 B) y `/v3/searchByName` tardo 32 s: el portal y el CDN de Xuper iban lentos a la vez. Tras el reinicio de las 01:46:39, cero incompletos.
+- **Arreglo:**
+  - Watchdog revisa `/health` (instantaneo, no depende del portal), 3 intentos con 4 s entre ellos; solo reinicia si el proceso de verdad no contesta.
+  - `/manifest.json` (`buildManifest`/`composeManifest`) sirve al instante el ultimo manifest guardado aunque haya vencido y lo renueva por detras (no espera al portal).
+  - `live-stream.js`: cuando un trozo se rinde, el log dice el estado del CDN (`trozo de N B sin completar tras X intentos (CDN 403 / sin respuesta / CDN 206 con M de N bytes); segmento incompleto`).
+- Respaldos: `/usr/local/bin/chuper-addon-watchdog.sh.bak-20261230`, `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261230`.
+
 ## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
 
 ```powershell
