@@ -113,6 +113,15 @@ Como reprobar:
   - `live-stream.js`: cuando un trozo se rinde, el log dice el estado del CDN (`trozo de N B sin completar tras X intentos (CDN 403 / sin respuesta / CDN 206 con M de N bytes); segmento incompleto`).
 - Respaldos: `/usr/local/bin/chuper-addon-watchdog.sh.bak-20261230`, `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261230`.
 
+### 3.4 VPS que "no responde" y hay que reiniciar a mano (31-dic-2026): era memoria del VPS, no Cloudflare
+
+- **Sintoma:** Tavo TV deja de cargar y hay que reiniciar la VPS a mano. Reinicios manuales vistos en `last -x reboot`: 30-dic 19:50 y 22:10 UTC, 31-dic 01:48, 15:18 y 16:41 UTC.
+- **Causa:** la VPS tenia **1 GB de RAM** (951 MB usables). El kernel registro **1138** veces `TCP: out of memory -- consider tuning tcp_mem` (desde el 29-dic 16h). En Ubuntu `tcp_rmem/tcp_wmem` podian crecer hasta 64 MB por socket y `tcp_mem` topaba en 170 MB (21297/28396/42594 paginas): con las conexiones del proxy (trozos en paralelo de cada canal + VOD + imagenes) la memoria TCP se agotaba, las conexiones nuevas se colgaban y Cloudflare no llegaba al origen. Ademas el 30-dic 12:00:35 el OOM-killer mato el node del addon (`Out of memory: Killed process ... node`, 447 MB RSS, chuper-addon.service).
+- **Cloudflare no era:** cuando la VPS esta sana, el dominio y la IP directa responden 200 en 0.3-0.6 s.
+- **Arreglo:** la VPS ya tiene **2 GB** (1957 MB, ~1360 MB disponibles, swap 0) y se aplico `/etc/sysctl.d/99-chuper-tcp.conf` (copia en `scripts/sysctl-99-chuper-tcp.conf`): `tcp_rmem/tcp_wmem` max 8 MB por socket y `tcp_mem` 49152/98304/196608 (192/384/768 MB).
+- **Verificado 31-dic 16:50 UTC:** 60 s de canal en vivo por el dominio -> 63/63 segmentos integros, max 689 ms, 0 fallos de playlist; RAM 640 MB usada de 1957, proxy 355 MB RSS, addon 109 MB; 0 `TCP: out of memory` tras el reinicio y el ajuste.
+- **Si vuelve a colgarse:** `last -x reboot`; `grep -c "TCP: out of memory" /var/log/kern.log`; `free -m`; `cat /proc/net/sockstat` (campo mem en paginas de 4 KB); `tail /var/log/chuper-watchdog.log`. Si `curl -k https://64.177.88.233:8443/health` tampoco responde desde fuera, no es Cloudflare: es la VPS.
+
 ## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
 
 ```powershell
