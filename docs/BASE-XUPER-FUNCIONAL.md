@@ -122,6 +122,15 @@ Como reprobar:
 - **Verificado 31-dic 16:50 UTC:** 60 s de canal en vivo por el dominio -> 63/63 segmentos integros, max 689 ms, 0 fallos de playlist; RAM 640 MB usada de 1957, proxy 355 MB RSS, addon 109 MB; 0 `TCP: out of memory` tras el reinicio y el ajuste.
 - **Si vuelve a colgarse:** `last -x reboot`; `grep -c "TCP: out of memory" /var/log/kern.log`; `free -m`; `cat /proc/net/sockstat` (campo mem en paginas de 4 KB); `tail /var/log/chuper-watchdog.log`. Si `curl -k https://64.177.88.233:8443/health` tampoco responde desde fuera, no es Cloudflare: es la VPS.
 
+### 3.5 Memoria del VPS: swap en SSD, zram y liberacion (31-dic-2026)
+
+- **Swap (archivo en SSD):** `/swapfile` paso de 2.4 GB a **4 GB** (ext4, `/etc/fstab` ya lo montaba; 43 GB libres en disco). Es el area de paginacion: si la RAM se llena, el kernel mueve paginas frias al SSD en vez de colgarse o matar procesos.
+- **zram (swap comprimido en RAM):** `zram-swap.service` (`scripts/zram-swap.service`) crea `/dev/zram0` de 1 GB con lz4 y prioridad 100 (se usa antes que el SSD; comprime ~2-3x). Total de swap visto por el sistema: **5 GB** (1 GB zram + 4 GB SSD).
+- **swappiness = 20** (`/etc/sysctl.d/99-chuper-mem.conf`, copia en `scripts/sysctl-99-chuper-mem.conf`): el swap se usa antes de llegar al limite, sin tirar de el de mas (los buffers del vivo deben vivir en RAM).
+- **Tope de memoria de Node:** `Environment=NODE_OPTIONS=--max-old-space-size=512` en `chuper-addon.service` (lo hereda el proxy hijo): V8 recolecta antes de que el proceso crezca sin control (addon ~100-130 MB, proxy ~250-350 MB RSS).
+- **Liberar memoria cada cierto tiempo:** si, pero solo cuando hace falta. El watchdog (cron cada minuto) ahora registra `mem=<MB disponibles>` cada 10 min y, si `MemAvailable` baja de **300 MB**, hace `sync; echo 1 > /proc/sys/vm/drop_caches` (suelta la cache de paginas; no toca la memoria de las apps) y lo anota en `/var/log/chuper-watchdog.log`. Soltar cache con memoria de sobra no ayuda: se vuelve a llenar sola.
+- Verificado 31-dic 16:59 UTC: `free -m` 1957 MB RAM (1218 disponibles), swap 5119 MB (0 en uso), zram lz4 activo, swappiness 20, addon 100 MB y proxy 290 MB RSS, /health 200 en 0.8 ms. Respaldo de la unidad: `chuper-addon.service.bak-20261231-mem`.
+
 ## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
 
 ```powershell

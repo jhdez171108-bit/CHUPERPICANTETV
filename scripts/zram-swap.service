@@ -1,0 +1,13 @@
+﻿[Unit]
+Description=Swap comprimido en RAM (zram) para CHUPERPICANTETV
+After=local-fs.target
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe zram num_devices=1; [ -b /dev/zram0 ] || exit 0; echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true; echo 1024M > /sys/block/zram0/disksize; mkswap /dev/zram0 >/dev/null && swapon -p 100 /dev/zram0'
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 2>/dev/null || true; echo 1 > /sys/block/zram0/reset 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

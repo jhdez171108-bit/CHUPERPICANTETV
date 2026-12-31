@@ -1,8 +1,9 @@
 #!/bin/bash
 # Vigila el addon de CHUPERPICANTETV cada minuto (cron de root).
-# Revisa /health, que responde al instante y no depende del portal de Xuper.
-# Antes miraba /manifest.json: cuando el portal tardaba 30-45 s el watchdog
-# reiniciaba el addon sin necesidad y cortaba todos los canales en vivo.
+# - /health responde al instante y no depende del portal de Xuper.
+# - Cada 10 min registra RSS del addon y memoria disponible del VPS.
+# - Si la memoria disponible baja de 300 MB, suelta la cache de paginas
+#   (no toca la memoria de las apps) para no llegar a quedarse sin memoria.
 set -u
 URL=http://127.0.0.1:8787/health
 LOG=/var/log/chuper-watchdog.log
@@ -17,9 +18,15 @@ for try in 1 2 3; do
   fi
   sleep 4
 done
+avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+if [ "$avail" -lt 300 ]; then
+  sync
+  echo 1 > /proc/sys/vm/drop_caches
+  echo "$(date -u +%FT%TZ) memoria baja (${avail}MB disponibles); cache de paginas liberada" >> "$LOG"
+fi
 m=$(date -u +%M)
 if [ $((10#$m % 10)) -eq 0 ]; then
   pid=$(systemctl show -p MainPID --value chuper-addon)
   rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')
-  echo "$(date -u +%FT%TZ) ok pid=$pid rss=${rss}KB" >> "$LOG"
+  echo "$(date -u +%FT%TZ) ok pid=$pid rss=${rss}KB mem=${avail}MB" >> "$LOG"
 fi
