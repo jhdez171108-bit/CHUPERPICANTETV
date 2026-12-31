@@ -92,6 +92,17 @@ Como reprobar:
 - En el VPS: `/tmp/livediag.mjs <code> 50` (playlist directa a cada CDN) y `/tmp/segdiag.mjs <code>` (GET completo vs rangos). Codigos de canal en `/catalog/tv/chuperpicantetv_live.json` (el id quita `chuperpicante_`).
 - Respaldos: `/opt/chuperpicantetv/xuper-proxy.bak-20261229-livefix` y `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261229-livefix`.
 
+### 3.3 Categorias de peliculas y series (31-dic-2026, addon 2.0.14)
+
+- Cada categoria es un catalogo propio en el manifest (igual que las categorias de canales), alimentado por una fila del portal (`getNextColumns`) que ya viene ordenada por lo mas nuevo. Definicion en `VOD_CATEGORIES` de `backend/xuper-addon.mjs`: `row` = nombre de la fila del portal, `columnId` = su numero (respaldo si el portal la renombra). Si la fila no existe se usa `columnId`.
+- El catalogo principal (`chuperpicantetv_peliculas`, `chuperpicantetv_series`) conserva el selector `genre` con todas las filas; las categorias no llevan selector (solo búsqueda/skip).
+- **Peliculas (19 catalogos):** principal, Estrenos (fila 2026, 76264), Estrenos de cine (2026 Peliculas teatrales, 79105), Accion (76275), Comedia (76274), Terror (Horror, 76273), Suspenso (76283), Crimen (76272), Ciencia ficcion (76286), Aventuras (76288), Romantico (76282), Familia (76277), Fantasia (Fantastico, 76278), Documental (88832), HBO (76266), Prime Video (76267), Apple TV+ (76268), Paramount+ (83893), Hulu (76270).
+- **Series (21 catalogos):** principal, Estrenos (2026, 76237), Drama (76245), Comedia (76262), Terror (Horror, 76260), Suspenso (76252), Crimen (76259), Misterio (76248), Ciencia ficcion (76258), Romantico (76251), Familia (76254), Telenovelas (76236), Drama Coreano (79106), Serie Turquia (84219), Documental (88831), Reality (Reality-TV, 76239), HBO (76243), Prime Video (76238), Apple TV+ (83897), Paramount+ (83899), Hulu (83898).
+- IDs: `chuperpicantetv_peliculas_<cat>` y `chuperpicantetv_series_<cat>` (p. ej. `chuperpicantetv_peliculas_terror`, `chuperpicantetv_series_comedia`).
+- Verificado 31-dic por https://chuper.dpdns.org: manifest 2.0.14 con 52 catalogos (12 TV + 19 peliculas + 21 series), 13 categorias probadas dan 200 con 50 fichas y posters en 350-500 ms, `skip=50` pagina bien. Pruebas `node --test backend/xuper-addon.test.mjs`: 22/22.
+- Si el portal agrega o renombra filas: mirar la lista con `resolver.getTab('movies'|'series')` (ver /tmp/rows.mjs) y ajustar `VOD_CATEGORIES`.
+- Respaldo: `/opt/chuperpicantetv/backend/xuper-addon.mjs.bak-20261231-cats`.
+
 ### 3.2 Watchdog y manifest (30-dic-2026, addon 2.0.13)
 
 - **El "bot" que vigila** es `/usr/local/bin/chuper-addon-watchdog.sh` (cron de root cada minuto; copia en `scripts/chuper-addon-watchdog.sh`). Log: `/var/log/chuper-watchdog.log` (linea `ok pid=... rss=...` cada 10 min, y `addon sin respuesta; reiniciando` cuando reinicia).

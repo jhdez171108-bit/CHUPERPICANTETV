@@ -37,7 +37,7 @@ const PROXY_URL = String(process.env.XUPER_UPSTREAM_URL || ('http://127.0.0.1:' 
 const BASE_URL_OVERRIDE = String(process.env.ADDON_BASE_URL || '').replace(/\/$/, '');
 
 const ADDON_ID = 'com.chuperpicantetv.live';
-const ADDON_VERSION = '2.0.13';
+const ADDON_VERSION = '2.0.14';
 const LIVE_CATALOG_ID = 'chuperpicantetv_live';
 const LIVE_CATEGORY_PREFIX = LIVE_CATALOG_ID + '_';
 const PREFIX_LIVE = 'chuperpicante_';
@@ -56,7 +56,76 @@ const VOD_CATALOGS = [
   { type: 'movie', id: 'chuperpicantetv_peliculas', name: 'CHUPERPICANTETV · Películas', tab: 'movies', contentType: 'movie', portalType: '1' },
   { type: 'series', id: 'chuperpicantetv_series', name: 'CHUPERPICANTETV · Series', tab: 'series', contentType: 'teleplay', portalType: '0' }
 ];
-const catalogsById = new Map(VOD_CATALOGS.map(def => [def.type + ':' + def.id, def]));
+
+// Categorías del catálogo VOD: cada una es un catálogo propio en el manifest
+// (igual que las categorías de canales en vivo) alimentado por una fila del
+// portal, que ya viene ordenada por lo más nuevo. `row` es el nombre de la
+// fila y `columnId` su número, que queda de respaldo si el portal la renombra.
+const VOD_CATEGORIES = [
+  // Películas
+  { type: 'movie', id: 'chuperpicantetv_peliculas_estrenos', name: 'Películas · Estrenos', row: '2026', columnId: 76264 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_cine', name: 'Películas · Estrenos de cine', row: '2026 Peliculas teatrales', columnId: 79105 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_accion', name: 'Películas · Acción', row: 'Acción', columnId: 76275 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_comedia', name: 'Películas · Comedia', row: 'Comedia', columnId: 76274 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_terror', name: 'Películas · Terror', row: 'Horror', columnId: 76273 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_suspenso', name: 'Películas · Suspenso', row: 'Suspenso', columnId: 76283 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_crimen', name: 'Películas · Crimen', row: 'Crimen', columnId: 76272 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_ciencia_ficcion', name: 'Películas · Ciencia ficción', row: 'Ciencia ficción', columnId: 76286 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_aventuras', name: 'Películas · Aventuras', row: 'Aventuras', columnId: 76288 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_romantico', name: 'Películas · Romántico', row: 'Romántico', columnId: 76282 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_familia', name: 'Películas · Familia', row: 'Familia', columnId: 76277 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_fantasia', name: 'Películas · Fantasía', row: 'Fantastico', columnId: 76278 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_documental', name: 'Películas · Documental', row: 'Documental', columnId: 88832 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_hbo', name: 'Películas · HBO', row: 'HBO Movie', columnId: 76266 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_prime', name: 'Películas · Prime Video', row: 'Prime Video Movie', columnId: 76267 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_apple', name: 'Películas · Apple TV+', row: 'Apple TV+ Movie', columnId: 76268 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_paramount', name: 'Películas · Paramount+', row: 'Paramount + Movie', columnId: 83893 },
+  { type: 'movie', id: 'chuperpicantetv_peliculas_hulu', name: 'Películas · Hulu', row: 'Hulu Movie', columnId: 76270 },
+  // Series
+  { type: 'series', id: 'chuperpicantetv_series_estrenos', name: 'Series · Estrenos', row: '2026', columnId: 76237 },
+  { type: 'series', id: 'chuperpicantetv_series_drama', name: 'Series · Drama', row: 'Drama', columnId: 76245 },
+  { type: 'series', id: 'chuperpicantetv_series_comedia', name: 'Series · Comedia', row: 'Comedia', columnId: 76262 },
+  { type: 'series', id: 'chuperpicantetv_series_terror', name: 'Series · Terror', row: 'Horror', columnId: 76260 },
+  { type: 'series', id: 'chuperpicantetv_series_suspenso', name: 'Series · Suspenso', row: 'Suspenso', columnId: 76252 },
+  { type: 'series', id: 'chuperpicantetv_series_crimen', name: 'Series · Crimen', row: 'Crimen', columnId: 76259 },
+  { type: 'series', id: 'chuperpicantetv_series_misterio', name: 'Series · Misterio', row: 'Misterio', columnId: 76248 },
+  { type: 'series', id: 'chuperpicantetv_series_ciencia_ficcion', name: 'Series · Ciencia ficción', row: 'Ciencia ficción', columnId: 76258 },
+  { type: 'series', id: 'chuperpicantetv_series_romantico', name: 'Series · Romántico', row: 'Romántico', columnId: 76251 },
+  { type: 'series', id: 'chuperpicantetv_series_familia', name: 'Series · Familia', row: 'Familia', columnId: 76254 },
+  { type: 'series', id: 'chuperpicantetv_series_telenovelas', name: 'Series · Telenovelas', row: 'Telenovelas', columnId: 76236 },
+  { type: 'series', id: 'chuperpicantetv_series_coreano', name: 'Series · Drama Coreano', row: 'Drama Coreano', columnId: 79106 },
+  { type: 'series', id: 'chuperpicantetv_series_turquia', name: 'Series · Serie Turquía', row: 'Serie Turquía', columnId: 84219 },
+  { type: 'series', id: 'chuperpicantetv_series_documental', name: 'Series · Documental', row: 'Documental', columnId: 88831 },
+  { type: 'series', id: 'chuperpicantetv_series_reality', name: 'Series · Reality', row: 'Reality-TV', columnId: 76239 },
+  { type: 'series', id: 'chuperpicantetv_series_hbo', name: 'Series · HBO', row: 'HBO Series', columnId: 76243 },
+  { type: 'series', id: 'chuperpicantetv_series_prime', name: 'Series · Prime Video', row: 'Prime Video Series', columnId: 76238 },
+  { type: 'series', id: 'chuperpicantetv_series_apple', name: 'Series · Apple TV+', row: 'Apple TV+ Series', columnId: 83897 },
+  { type: 'series', id: 'chuperpicantetv_series_paramount', name: 'Series · Paramount+', row: 'Paramount + Series', columnId: 83899 },
+  { type: 'series', id: 'chuperpicantetv_series_hulu', name: 'Series · Hulu', row: 'Hulu Series', columnId: 83898 }
+];
+
+function vodCategoryDef(category) {
+  const isSeries = category.type === 'series';
+  return {
+    type: category.type,
+    id: category.id,
+    name: 'CHUPERPICANTETV · ' + category.name,
+    tab: isSeries ? 'series' : 'movies',
+    contentType: isSeries ? 'teleplay' : 'movie',
+    portalType: isSeries ? '0' : '1',
+    row: category.row,
+    columnId: category.columnId
+  };
+}
+
+// Orden del manifest: Películas, sus categorías, Series y las suyas.
+const VOD_ALL = [
+  VOD_CATALOGS[0],
+  ...VOD_CATEGORIES.filter(c => c.type === 'movie').map(vodCategoryDef),
+  VOD_CATALOGS[1],
+  ...VOD_CATEGORIES.filter(c => c.type === 'series').map(vodCategoryDef)
+];
+const catalogsById = new Map(VOD_ALL.map(def => [def.type + ':' + def.id, def]));
 
 const resolver = createXuperResolver({ baseUrl: PROXY_URL, logger: message => console.log(message) });
 
@@ -251,9 +320,12 @@ async function columnForCatalog(def, genre) {
   const rows = await tabRows(def.tab);
   const usable = rows.filter(row => row && row.columnId);
   if (genre) {
-    const wanted = String(genre).trim().toLowerCase();
-    const match = usable.find(row => String(row.name || '').trim().toLowerCase() === wanted);
-    return match ? Number(match.columnId) : 0;
+    const wanted = normalizeLabel(genre);
+    const match = usable.find(row => normalizeLabel(row.name) === wanted)
+      || usable.find(row => normalizeLabel(row.alias) === wanted);
+    if (match) return Number(match.columnId);
+    // Si el portal renombró la fila, la categoría conserva su columna conocida.
+    return def.columnId ? Number(def.columnId) : 0;
   }
   const all = usable.find(row => /^(all|todas|todos)$/i.test(String(row.name || '').trim()));
   if (all) return Number(all.columnId);
@@ -513,10 +585,14 @@ async function buildManifest(base) {
 }
 
 async function composeManifest(base) {
-  const vodCatalogs = await Promise.all(VOD_CATALOGS.map(async def => {
-    const genres = await genresForTab(def.tab);
+  const vodCatalogs = await Promise.all(VOD_ALL.map(async def => {
     const extra = [];
-    if (genres.length) extra.push({ name: 'genre', options: genres, isRequired: false });
+    // Las categorías tienen fila fija (Estrenos, Terror...); sólo el catálogo
+    // principal lleva el selector de género con todas las filas del portal.
+    if (!def.row) {
+      const genres = await genresForTab(def.tab);
+      if (genres.length) extra.push({ name: 'genre', options: genres, isRequired: false });
+    }
     extra.push({ name: 'search', isRequired: false });
     extra.push({ name: 'skip', isRequired: false });
     return { type: def.type, id: def.id, name: def.name, extra };
@@ -613,7 +689,7 @@ async function handleCatalog(req, res, base, type, catalogId, rawExtra, searchPa
   if (extra.search) {
     assets = await searchItems(extra.search, def.contentType, extra.skip, CATALOG_PAGE);
   } else {
-    const columnId = await columnForCatalog(def, extra.genre);
+    const columnId = await columnForCatalog(def, def.row || extra.genre);
     if (columnId) assets = await catalogItems(columnId, def.contentType, extra.skip, CATALOG_PAGE);
   }
   const metas = assets.map(asset => catalogMeta(def, asset, base)).filter(Boolean);
@@ -853,7 +929,7 @@ scheduleChannelRefresh(Math.min(5000, CHANNELS_REFRESH_MS));
 server.listen(PORT, HOST, () => {
   console.log('[CHUPERPICANTETV] addon + proxy Xuper escuchando en http://' + HOST + ':' + PORT +
     ' (proxy interno ' + PROXY_URL + ')');
-  console.log('[CHUPERPICANTETV] ' + channels.length + ' canales en vivo; ' + VOD_CATALOGS.length + ' catálogos VOD');
+  console.log('[CHUPERPICANTETV] ' + channels.length + ' canales en vivo; ' + VOD_ALL.length + ' catálogos VOD');
 });
 
 function shutdown() {

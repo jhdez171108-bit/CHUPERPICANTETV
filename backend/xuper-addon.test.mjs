@@ -42,6 +42,14 @@ function createFakeXuper(options) {
     222: [
       { contentId: 'M4', name: 'HBO Uno', contentType: 'movie', type: '1' },
       { contentId: 'M5', name: 'HBO Dos', contentType: 'movie', type: '1' }
+    ],
+    // columnas de las categorías (fila del portal): Acción y Comedia de series
+    76275: [
+      { contentId: 'M6', name: 'Acción Uno', contentType: 'movie', type: '1' },
+      { contentId: 'M7', name: 'Acción Dos', contentType: 'movie', type: '1' }
+    ],
+    76262: [
+      { contentId: 'T2', name: 'Comedia Serie', contentType: 'teleplay', type: '0' }
     ]
   };
   const items = {
@@ -204,7 +212,8 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     assert.deepEqual(manifest.types, ['tv', 'movie', 'series']);
     assert.deepEqual(manifest.idPrefixes, ['chuperpicante_', 'chupervod_']);
     assert.deepEqual(manifest.resources, ['catalog', 'meta', 'stream']);
-    assert.deepEqual(manifest.catalogs.map(c => c.id), [
+    const catalogIds = manifest.catalogs.map(c => c.id);
+    assert.deepEqual(catalogIds.slice(0, 13), [
       'chuperpicantetv_live',
       'chuperpicantetv_live_deportes',
       'chuperpicantetv_live_noticias',
@@ -217,9 +226,12 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
       'chuperpicantetv_live_religion',
       'chuperpicantetv_live_abiertos',
       'chuperpicantetv_live_otros',
-      'chuperpicantetv_peliculas',
-      'chuperpicantetv_series'
+      'chuperpicantetv_peliculas'
     ]);
+    assert.ok(catalogIds.includes('chuperpicantetv_peliculas_estrenos'));
+    assert.ok(catalogIds.includes('chuperpicantetv_peliculas_terror'));
+    assert.ok(catalogIds.includes('chuperpicantetv_series'));
+    assert.ok(catalogIds.includes('chuperpicantetv_series_comedia'));
     const liveCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_live');
     const liveGenreExtra = liveCatalog.extra.find(e => e.name === 'genre');
     assert.equal(liveGenreExtra.options.length, 11);
@@ -230,6 +242,10 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     const movieCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_peliculas');
     const genreExtra = movieCatalog.extra.find(e => e.name === 'genre');
     assert.deepEqual(genreExtra.options, ['HBO Movie']);
+    const actionCatalog = manifest.catalogs.find(c => c.id === 'chuperpicantetv_peliculas_accion');
+    assert.equal(actionCatalog.type, 'movie');
+    assert.ok(actionCatalog.name.endsWith('Películas · Acción'));
+    assert.equal(actionCatalog.extra.some(e => e.name === 'genre'), false);
   });
 
   await t.test('catálogo TV paginado y con búsqueda', async () => {
@@ -311,6 +327,17 @@ test('addon Xuper: catálogo, metadatos y reproducción de TV, películas y seri
     assert.deepEqual(genre.json.metas.map(m => m.id), ['chupervod_m_M4', 'chupervod_m_M5']);
     const search = await get('/catalog/movie/chuperpicantetv_peliculas/search=juego.json');
     assert.deepEqual(search.json.metas.map(m => m.id), ['chupervod_m_M9']);
+  });
+
+  await t.test('catálogo por categoría: usa la columna de la fila del portal', async () => {
+    const action = await get('/catalog/movie/chuperpicantetv_peliculas_accion.json');
+    assert.equal(action.status, 200);
+    assert.deepEqual(action.json.metas.map(m => m.id), ['chupervod_m_M6', 'chupervod_m_M7']);
+    assert.ok(action.json.metas.every(m => m.type === 'movie'));
+    const comedy = await get('/catalog/series/chuperpicantetv_series_comedia.json');
+    assert.equal(comedy.status, 200);
+    assert.deepEqual(comedy.json.metas.map(m => m.id), ['chupervod_s_T2']);
+    assert.equal((await get('/catalog/movie/chuperpicantetv_peliculas_otra.json')).status, 404);
   });
 
   await t.test('catálogo de series: filtra fichas teleplay de la fila', async () => {
