@@ -131,6 +131,15 @@ Como reprobar:
 - **Liberar memoria cada cierto tiempo:** si, pero solo cuando hace falta. El watchdog (cron cada minuto) ahora registra `mem=<MB disponibles>` cada 10 min y, si `MemAvailable` baja de **300 MB**, hace `sync; echo 1 > /proc/sys/vm/drop_caches` (suelta la cache de paginas; no toca la memoria de las apps) y lo anota en `/var/log/chuper-watchdog.log`. Soltar cache con memoria de sobra no ayuda: se vuelve a llenar sola.
 - Verificado 31-dic 16:59 UTC: `free -m` 1957 MB RAM (1218 disponibles), swap 5119 MB (0 en uso), zram lz4 activo, swappiness 20, addon 100 MB y proxy 290 MB RSS, /health 200 en 0.8 ms. Respaldo de la unidad: `chuper-addon.service.bak-20261231-mem`.
 
+### 3.6 Cloudflare bloqueo la zona chuper.dpdns.org (2-ene-2027): usar la IP directa
+
+- **Sintoma:** Tavo TV/Stremio dejan de cargar; `https://chuper.dpdns.org/manifest.json` devuelve **HTTP 403 "Website Access Blocked - Cloudflare has restricted access to this website due to Terms of Service violations. The affected zone is chuper.dpdns.org"` (pagina de Cloudflare). El VPS esta sano: por la IP directa `https://64.177.88.233:8443/health` da 200 en 0.3-0.4 s.
+- **Arreglo inmediato:** URL del addon en Tavo TV/Stremio -> **https://64.177.88.233:8443/manifest.json**. El certificado de la IP (`/etc/letsencrypt/live/chuper-ip`, perfil shortlived, SAN IP 64.177.88.233, renovacion webroot por ARI) es valido y no hace falta `-k`.
+- **Cambio en el addon:** `Environment=ADDON_BASE_URL=https://64.177.88.233:8443` en `chuper-addon.service` (respaldo `chuper-addon.service.bak-20270102-cf`). `baseFromRequest` usa ese override, asi que manifest, imagenes y URLs de stream/playlist salen ya con la IP; antes de este cambio el manifest por IP devolvia stream URLs con el dominio bloqueado.
+- **Verificado 2-ene 06:15 UTC por la IP:** catalogo TV 100 canales, GH VIP playlist 200 y segmento 200 (2.12 MB, TS OK, 177/773 ms), pelicula Audrey playlist 200 y seg/0 200 (4.00 MB).
+- **Certificado IP:** vence 6-ene-2027 10:06 UTC; `certbot` lo renueva solo (snap.certbot.renew.timer dos veces al dia; `ari_retry_after = 2027-01-02T04:14:59`). Si hiciera falta: `certbot renew --cert-name chuper-ip` y `systemctl reload nginx`.
+- Si Cloudflare levanta el bloqueo, `https://chuper.dpdns.org/manifest.json` volvera a funcionar; mientras tanto la IP es la via. Para reclamar: soporte de Cloudflare (el 403 es de la zona, no del VPS).
+
 ## 4. Pruebas de humo (una pelicula, una serie, un canal al azar)
 
 ```powershell
